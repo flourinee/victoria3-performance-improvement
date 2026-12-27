@@ -118,6 +118,9 @@ void stats(unsigned long long*);
 namespace v3::queue_eval_fast {
 #ifdef V3_QUEUE_METRICS
 void experiment_stats(unsigned long long*) noexcept;
+#ifdef V3_PROFILE
+void snapshot_experiment() noexcept;
+#endif
 #endif
 bool prepare(unsigned char*, bool);
 void stats(unsigned long long*);
@@ -449,6 +452,9 @@ extern "C" __declspec(dllexport) void WINAPI V3ExtraStats(unsigned long long* ou
     v3::supply_astar_fast::stats(out + 30);
     v3::pop_set_fast::stats(out + 34);
     v3::queue_eval_fast::stats(out + 38);
+#if defined(V3_QUEUE_METRICS) && defined(V3_PROFILE)
+    v3::queue_eval_fast::snapshot_experiment();
+#endif
 }
 
 extern "C" __declspec(dllexport) size_t WINAPI V3FormatDiagSummary(char* buf, size_t cap, BOOL reset_window) {

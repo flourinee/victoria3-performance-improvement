@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 import tempfile
+import shutil
 import unittest
 
 import compare
@@ -30,7 +31,10 @@ class PatchPairTest(unittest.TestCase):
         return cp.compare_enabled(self.a, self.b, self.builds)
 
     def test_pair_keeps_old_comparator_strict(self):
-        self.assertEqual(self.check()['speedup'], 1.0)
+        result = self.check()
+        self.assertEqual(result['speedup'], 1.0)
+        self.assertEqual(result['main']['elapsed_ns'], 60_000_000_000)
+        self.assertGreaterEqual(len(result['main']['intervals']['week_00_06_s']), 17)
         with self.assertRaises(ValueError):
             compare.compare(self.a, self.b)
         with self.assertRaises(ValueError):
@@ -50,6 +54,9 @@ class PatchPairTest(unittest.TestCase):
                 path.write_text(json.dumps(meta | change))
                 self.check()
         path.write_text(json.dumps(meta))
+        (self.b/'engine.csv.queue').touch()
+        with self.assertRaises(ValueError):
+            self.check()
         (self.b/'engine.csv.market').touch()
         with self.assertRaises(ValueError):
             self.check()
@@ -75,3 +82,21 @@ class PatchPairTest(unittest.TestCase):
         csv.write_text(csv.read_text()+',0')
         with self.assertRaises(ValueError):
             self.check()
+
+    def test_abba_requires_distinct_same_input_runs(self):
+        a2, b2 = self.a.with_name('repeat-main'), self.b.with_name('repeat-test')
+        for src, dest, stamp in [(self.a, a2, '105'), (self.b, b2, '106')]:
+            shutil.copytree(src, dest)
+            log = dest/'engine.csv'
+            log.write_text(log.read_text().replace(',100,', ','+stamp+',', 1))
+        log = self.b/'engine.csv'
+        log.write_text(log.read_text().replace(',100,', ',102,', 1))
+        order = [self.a, self.b, b2, a2]
+        result = cp.series(order, self.builds)
+        self.assertEqual(result['paired_ratios'], [1.0, 1.0])
+        for bad in (order[:-1], order[:3]+[self.a], [self.b,self.a,b2,a2]):
+            with self.assertRaises(ValueError):
+                cp.series(bad, self.builds)
+        save = b2/'save games/autosave.v3'
+        save.write_bytes(save.read_bytes().replace(b'population=45', b'population=46'))
+        self.assertIsNone(cp.series(order, self.builds)['speedup'])

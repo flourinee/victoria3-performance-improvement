@@ -1,12 +1,15 @@
 """Compare two enabled, rendered, no-Mod custom runs against frozen builds."""
 import argparse
+from datetime import datetime
 import json
 from pathlib import Path
 import re
 import sys
+import statistics
 
 from benchmark_install import MODULES, _file_hash
 from compare import conditions, inspect_run, valid_hash
+from mp_compare import pace
 
 QUEUE = str(Path("V3Performance/V3TaskQueue.dll"))
 
@@ -30,27 +33,48 @@ def pairing(left, right, allow):
     return dict(main=left, candidate=right, allow=sorted(changed))
 
 
+def window_times(folder, stats):
+    """After measure() has validated cadence, report unrounded monotonic endpoints."""
+    first, last = (datetime.fromisoformat(stats[k]) for k in ('start', 'end'))
+    times = {}
+    for line in (folder/'ticks.csv').read_text().splitlines():
+        if 'Processing Tick:' not in line:
+            continue
+        date = datetime(*map(int, line.split()[-1].split('.')))
+        if first <= date <= last:
+            times[date] = (round(float(line.partition(',')[0]) * 1e9),)
+    if len(times) != 4*stats['days']+1:
+        raise ValueError('Expected every tick in the verified window')
+    span = times[last][0]-times[first][0]
+    if span <= 0 or abs(span/1e9-stats['seconds']) > 0.00051:
+        raise ValueError('Inconsistent measurement endpoints')
+    return dict(elapsed_ns=span, intervals=pace(list(times), times))
+
+
+def enabled_run(folder, kind, builds):
+    meta = json.loads((folder / 'run.json').read_text(encoding='utf8'))
+    if (meta.get('custom_save') is not True or meta.get('profile') != 'tuned' or
+            meta.get('session_active') is not True or not meta.get('allocator') or
+            (folder / 'engine.csv.market').exists() or (folder / 'engine.csv.queue').exists() or
+            meta.get('files_verified') != builds[kind]['files']):
+        raise ValueError(f"Invalid {kind} installation, capture or session")
+    config = conditions(meta)
+    stats, errors = inspect_run(folder, meta)
+    if (not stats.get('renderer') or not stats['workers'] or stats['mods'] or
+            not stats.get('max_ideal_cores') or stats['seconds'] <= 0):
+        raise ValueError("Require a rendered, enabled, no-Mod run with worker evidence")
+    stats.update(window_times(folder, stats))
+    inputs = (config, (folder / 'content_load.json').read_bytes(), stats['renderer'],
+              stats['workers'], stats['dlc'], stats['mounted_dlc'], stats['mods_sha256'])
+    return inputs, stats, errors
+
+
 def compare_enabled(main, candidate, builds):
     pairing(builds['main'], builds['candidate'], builds['allow'])
     if main.samefile(candidate):
         raise ValueError("Same run supplied twice")
-    archives = []
-    for folder, kind in ((main, 'main'), (candidate, 'candidate')):
-        meta = json.loads((folder / 'run.json').read_text(encoding='utf8'))
-        if (meta.get('custom_save') is not True or meta.get('profile') != 'tuned' or
-                meta.get('session_active') is not True or not meta.get('allocator') or
-                (folder / 'engine.csv.market').exists() or
-                meta.get('files_verified') != builds[kind]['files']):
-            raise ValueError(f"Invalid {kind} installation, capture or session")
-        config = conditions(meta)
-        stats, errors = inspect_run(folder, meta)
-        if (not stats.get('renderer') or not stats['workers'] or stats['mods'] or
-                not stats.get('max_ideal_cores') or stats['seconds'] <= 0):
-            raise ValueError("Require a rendered, enabled, no-Mod run with worker evidence")
-        inputs = (config, (folder / 'content_load.json').read_bytes(), stats['renderer'],
-                  stats['workers'], stats['dlc'], stats['mounted_dlc'], stats['mods_sha256'])
-        archives.append((inputs, stats, errors))
-    (a, x, before), (b, y, after) = archives
+    a, x, before = enabled_run(main, 'main', builds)
+    b, y, after = enabled_run(candidate, 'candidate', builds)
     if a != b:
         raise ValueError("Different settings, inputs, loadout, renderer, workers or window")
     same = x['simulation_sha256'] == y['simulation_sha256']
@@ -58,8 +82,44 @@ def compare_enabled(main, candidate, builds):
                 candidate_commit=builds['candidate']['commit'], same_simulation=same,
                 same_save_state=x['state_sha256'] == y['state_sha256'],
                 added_errors=after-before, removed_errors=before-after,
-                speedup=x['seconds']/y['seconds'] if same and before == after else None,
+                speedup=x['elapsed_ns']/y['elapsed_ns'] if same and before == after else None,
                 attribution='Whole builds only. Check per-path hit and fallback counters separately.')
+
+
+def series(folders, builds):
+    """Validate complete ABBA blocks without treating ticks as replicates."""
+    pairing(builds['main'], builds['candidate'], builds['allow'])
+    if not folders or len(folders) % 4 or len({p.resolve() for p in folders}) != len(folders):
+        raise ValueError('Expected distinct ABBA blocks')
+    ref = None
+    entries = []
+    seen = set()
+    for i, folder in enumerate(folders):
+        kind = 'main' if i % 4 in (0, 3) else 'candidate'
+        inputs, stats, errors = enabled_run(folder, kind, builds)
+        # Reject accidental re-use even if an archive was copied to another directory.
+        identity = (_file_hash(folder/'engine.csv'), _file_hash(folder/'ticks.csv'))
+        if identity in seen:
+            raise ValueError('Duplicate measurement')
+        seen.add(identity)
+        if ref is None:
+            ref = (inputs, stats['simulation_sha256'], errors)
+        if inputs != ref[0]:
+            raise ValueError('Changing inputs in series')
+        entries.append(dict(kind=kind, stats=stats,
+                            same_simulation=stats['simulation_sha256'] == ref[1],
+                            added_errors=errors-ref[2], removed_errors=ref[2]-errors))
+    valid = all(x['same_simulation'] and not x['added_errors'] and not x['removed_errors'] for x in entries)
+    durations = [x['stats']['elapsed_ns'] for x in entries]
+    ratios = []
+    if valid:
+        for i in range(0, len(entries), 4):
+            a, b, c, d = durations[i:i+4]
+            ratios.extend([a/b, d/c])
+    return dict(builds=builds, entries=entries, paired_ratios=ratios,
+                speedup=statistics.median(ratios) if ratios else None,
+                blocks=len(entries)//4,
+                attribution='Screening only. Inspect hit counts, order effects and independent repeats.')
 
 
 def main():
@@ -75,17 +135,22 @@ def main():
     pair.add_argument('manifest', type=Path)
     pair.add_argument('main_run', type=Path)
     pair.add_argument('candidate_run', type=Path)
+    abba = sub.add_parser('abba')
+    abba.add_argument('manifest', type=Path)
+    abba.add_argument('runs', type=Path, nargs='+')
     args = parser.parse_args()
     try:
         if args.mode == 'pin':
             result = pairing(manifest(args.main_dist, args.main_commit),
                              manifest(args.candidate_dist, args.candidate_commit),
                              list(map(str, args.allow)) if args.allow else [QUEUE])
+        elif args.mode == 'abba':
+            result = series(args.runs, json.loads(args.manifest.read_text(encoding='utf-8-sig')))
         else:
             result = compare_enabled(args.main_run, args.candidate_run,
                                      json.loads(args.manifest.read_text(encoding='utf-8-sig')))
         print(json.dumps(result, indent=2))
-        return int(args.mode == 'pair' and result['speedup'] is None)
+        return int(args.mode != 'pin' and result['speedup'] is None)
     except (OSError, ValueError, TypeError, KeyError, IndexError) as exc:
         parser.exit(2, f'Invalid comparison: {exc}\n')
 

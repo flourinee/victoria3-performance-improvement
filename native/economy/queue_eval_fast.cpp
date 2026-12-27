@@ -617,6 +617,34 @@ void experiment_stats(unsigned long long* out) noexcept {
     out[2] = range_hits.load(std::memory_order_relaxed);
     out[3] = range_misses.load(std::memory_order_relaxed);
 }
+
+#ifdef V3_PROFILE
+// engine.csv remains at 75 columns. This process-private diagnostic is read
+// only after the run. No extra file I/O on patched evaluation threads.
+void snapshot_experiment() noexcept {
+    static HANDLE file = []() -> HANDLE {
+        wchar_t path[32768]{};
+        const DWORD len = GetEnvironmentVariableW(L"V3PERF_TEST_TRACE", path, 32768);
+        constexpr wchar_t ext[] = L".queue";
+        if (!len || len > 32768 - sizeof(ext)/sizeof(wchar_t)) return INVALID_HANDLE_VALUE;
+        std::memcpy(path+len,ext,sizeof(ext));
+        return CreateFileW(path,GENERIC_WRITE,FILE_SHARE_READ,nullptr,CREATE_NEW,
+                           FILE_ATTRIBUTE_NORMAL,nullptr);
+    }();
+    if (file == INVALID_HANDLE_VALUE) return;
+    unsigned long long v[4]{};
+    experiment_stats(v);
+    char line[384]{};
+    const int n = std::snprintf(line,sizeof(line),
+        "pid=%lu single_scans=%llu owner_scans=%llu flips=%llu resets=%llu "
+        "long_scans=%llu saved_adds=%llu range_hits=%llu range_misses=%llu\n",
+        GetCurrentProcessId(),g_q_scans.load(std::memory_order_relaxed),
+        g_owner_scans.load(std::memory_order_relaxed),g_valid_flips.load(std::memory_order_relaxed),
+        g_count_index_resets.load(std::memory_order_relaxed),v[0],v[1],v[2],v[3]);
+    DWORD wrote{};
+    if (n>0 && size_t(n)<sizeof(line)) WriteFile(file,line,DWORD(n),&wrote,nullptr);
+}
+#endif
 #endif
 
 void stats(unsigned long long* out) {
