@@ -26,6 +26,74 @@ python -B scripts/compare.py ".local/<base_run>" ".local/<tuned_run>"
 
 离线验证可运行 `python -B -m unittest tests.test_benchmark_save tests.test_benchmark_install tests.test_benchmark_custom tests.test_compare_custom`。这些测试使用合成数据，不启动游戏。
 
+## 实机 CUDA 市场计算
+
+实验只对 Windows x64 1.15.3 单机自选存档的显式基准生效。正常 Play.exe 不加载 CUDA。只在市场需求原生快路径的已有签名、调用点和单机检查通过后尝试新路径。保留原有 27 项掩码，未新增游戏钩子。见[当前实机结果](RESULTS.md#实机-cuda-与显存对照)。
+
+### 编译和离线检查
+
+使用 UCRT64 GCC、MSVC x64 和支持 C++20 的 CUDA Toolkit。开发配置为 CUDA 13.3 和 Tesla T10。编译目标 compute_75，驱动须支持生成的 PTX。构建将 PTX 内嵌到任务 DLL，运行时从系统目录解析 NVIDIA 驱动。标准构建不需要 CUDA 工具链。
+
+~~~powershell
+./build.ps1 -LiveMarket -Toolchain "<UCRT64 bin>"
+python -B -m unittest tests.bootstrap
+python -B scripts/test_live.py --capture .local/cuda/engine.csv.market
+python -B scripts/market_reuse.py .local/cuda/engine.csv.market
+~~~
+
+驱动自测使用设备 0，可重复传入 --capture。自测覆盖基础输入、完整订单、目标变化、哈希相同但上下限不同、多人旁路、会话失效和并发访问。build.ps1 的普通 CPU 单测不要求本机有 NVIDIA 显卡。LiveMarket 不与 TaskTiming 或两项队列实验混编。切换版本前保留匹配的 dist，按[贡献指南](CONTRIBUTING.md)卸载旧测试版本，不要覆盖第三方 version.dll。
+
+### 工作方式
+
+- [键与计算](../native/cuda/live_basis.hpp)保存请求内的有效行数、除数、逐行原始订单、州数量、权重、上下界和基价。哈希仅用于选槽，命中必须逐字节匹配有效字段。目标商品属于本次请求，不跨调用保留其指针。目标重复时按本次掩码求和。
+- [游戏线程](../native/cuda/live_market.cpp)只尝试立即获取缓存。未命中时复制数值并标记待算，即刻交回当前 CPU 路径。冲突、越界、缓存未就绪、会话切换或进入联机都不能使用过期结果。热路径不分配堆内存，不等待 CUDA。
+- [独立工作线程](../native/cuda/live_driver.hpp)从 8,192 个槽中分批取出最多 256 个请求，异步传输并执行[定点数内核](../native/cuda/live_basis.cu)。同步仅发生在该线程。驱动或计算错误使本次进程停用实验，继续 CPU 计算。驱动、缓存和线程均由该游戏进程持有，验证结束后退出进程释放资源。
+- 基础模式 gpu 复用 GPU 计算的需求差、原始权重、裁剪结果和总量。订单变化由 CPU 补算，分母变更时重新归一化所有相关行。full-gpu 将每行订单变化也放入键，GPU 同时计算新旧分母和裁剪值，CPU 只按当前目标选取结果并提交。命中率和设备工作量应一起观察。
+- verify 与 full-verify 保持主线 CPU 输出，逐批核对所有 GPU 中间量并逐次比对命中时的六个输出字段。gpu 与 full-gpu 每批抽查第一项中间量，只有就绪且输入完全匹配的结果才供游戏使用。cpu 与 full-cpu 用相同键在未命中时同步准备，作为缓存对照，不使用 CUDA 计算。
+
+在 full-gpu 中，第二版只传输有效行。未就绪时可直接在当前数值副本上完成计算，计入 cold。旁路模式下 cold 也核对全部六个输出。h2d 和 d2h 为累积上行与下行字节，旧版没有这两列时按任务数与固定结构大小估算。设备批次耗时可与游戏线程重叠，不能从整窗耗时中直接相减。
+
+### 显存余量与对照条件
+
+采集显存或运行实时市场实验时，脚本在游戏启动前通过 nvidia-smi 读取各张 NVIDIA 卡的空闲 MiB。渲染器和计算设备可以不同。实验机测得仅渲染就可能使用 5 GiB 以上，因此默认要求每张卡至少空闲 6,144 MiB，支持按实测环境显式设置 --min-free-vram-mib。读数不可用或不足时本轮不启动。普通未开启这两项的启动流程不受影响。检查只反映启动当时的余量，不保证运行期间其他进程不会分配显存。
+
+### 实测顺序与命令
+
+在相同的无 Mod 输入上依次完成两个旁路验证，检查 mismatch、error、模拟摘要和错误差异。验证通过后分别用 gpu、full-gpu、cpu、full-cpu 运行相同命令。主线也开启 --vram-stats，省略 --live-market。每轮一个独立进程。选取的计算设备序号为 0 到 9，默认 0。自选档和两边对应的 dist 必须一致可核验。
+
+~~~powershell
+python -B scripts/benchmark.py tuned --save "<存档>" --game-dir "<隔离游戏目录>" --user-dir "<无 Mod 设置>" --live-market verify --market-device 0
+python -B scripts/benchmark.py tuned --save "<存档>" --game-dir "<隔离游戏目录>" --user-dir "<无 Mod 设置>" --live-market full-verify --market-device 0
+python -B scripts/benchmark.py tuned --save "<存档>" --game-dir "<隔离游戏目录>" --user-dir "<无 Mod 设置>" --vram-stats
+python -B scripts/market_report.py "<运行目录一>" "<运行目录二>" > .local/market-memory.csv
+~~~
+
+- 时间结论使用 compare_patches.py 的 pin 和 abba。主线与各候选均须启用同样的显存采样设置。某一构建在组内不得切换计算模式和设备。旁路验证、离线采样与无法证明实际使用 CUDA 的轮次不能作为 GPU 性能证据。
+- [实时计数](../scripts/live_stats.py)取 engine.csv.live 在 120 天时间窗内首末有效采样之差。计数约每秒一次，覆盖时间略短于完整 120 日。记录请求、基础行、变化行、零变化、未就绪、锁冲突、替换、实际采用、批量大小和设备耗时。累计计数可能在同一毫秒重复采样，按单调性和进程、会话核验。CPU 侧的 applied 也包含同步填入后立即采用的请求。不能把 CPU 的 applied 当成缓存命中率。
+- [显存采样](../scripts/vram.py)每约 250 毫秒从 Windows PDH 的 GPU Process Memory 获取目标 PID 和适配器的 Dedicated Usage 与 Shared Usage，通过 CUDA LUID 映射到设备。记录 vram.csv 和 vram.json。分别报告加载及预热期、正式时间窗和整个进程的专用显存，系统共享内存单列。各设备峰值可能出现在不同时刻。未出现的设备不填零。采样峰值可能低于瞬时峰值，计时窗最大空隙超过 1 秒时不用于比较。计数器参考 [PdhAddEnglishCounterW](https://learn.microsoft.com/en-us/windows/win32/api/pdh/nf-pdh-pdhaddenglishcounterw) 和 [PdhGetFormattedCounterArrayW](https://learn.microsoft.com/en-us/windows/win32/api/pdh/nf-pdh-pdhgetformattedcounterarrayw)。
+
+### 先内部比较，再与原版和主线对照
+
+内部对比先使用 compare_patches.py pin 固定自己的上一版和新版，双方均为 full-gpu。用新版本的同一套 DLL 比较纯 CPU 和 CUDA 时加 --backend-pair full。对应的两档均采用同一套需求及订单逻辑，CPU 版的模拟计算不创建 CUDA 工作线程，渲染仍为 DX11。切换到外部对照前重新固定上游与新版本的构建清单。
+
+~~~powershell
+python -B scripts/compare_patches.py abba .local/internal.json "<旧1>" "<新1>" "<新2>" "<旧2>"
+python -B scripts/compare_patches.py abba .local/internal.json --backend-pair full "<CPU1>" "<GPU1>" "<GPU2>" "<CPU2>"
+python -B scripts/compare_patches.py baab .local/upstream.json "<新1>" "<主线1>" "<主线2>" "<新2>"
+python -B scripts/compare_three.py .local/upstream.json "<原版1>" "<主线1>" "<新1>" "<原版2>" "<主线2>" "<新2>"
+~~~
+
+[三方对照工具](../scripts/compare_three.py) 每轮按原版、主线和候选目录传参。实际执行顺序可反转。原版用空安装清单、没有本项目的 DLL，执行 benchmark.py base --vram-stats --save。主线与候选用 tuned，在相应独立构建中各自核验。三方间均核对模拟摘要、错误多重集和测量条件。任何一步失败均不发布三方倍率。分别将候选换成 full-cpu 和 full-gpu，可共用完全相同的原版与主线测量。禁止把显存压力不同的历史结果作为同轮输入。
+
+### 估算单次请求的 CPU 成本
+
+[成本模型](../native/cuda/live_cost.cpp)接受一份或多份带单个目标的 .market 输入。不启动游戏或 CUDA。命令使用 UCRT64 编译器。记录中未保留游戏对象地址、完整稀疏位图与线程归属，因此只能用同一数值输入比较局部算法，不能用于整局性能声明。
+
+~~~powershell
+g++ -std=c++20 -O3 -Wall -Wextra -static native/cuda/live_cost.cpp -o .local/live_cost.exe
+./.local/live_cost.exe .local/cuda/engine.csv.market
+~~~
+
 ## CUDA 市场计算实验
 
 本分支用独立进程复算单机市场需求。当前 [on_10434d0](../native/economy/market_delta_fast.cpp) 要在调用返回前写好六个结果，调用者可能立即使用。采样只复制已完成的数值。游戏继续使用 CPU 结果，正式版没有 GPU 依赖。请勿把回放吞吐量换算成游戏天数或帧率。参见[实测数据](RESULTS.md#cuda-市场批量回放)。

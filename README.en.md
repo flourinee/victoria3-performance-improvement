@@ -14,7 +14,7 @@
 
 </div>
 
-> **Queue and CPU/GPU experiments**　Optional construction indexes and a hybrid market replay are available. Offline counting improved on five fixtures. The no-Mod game trial did not establish a speedup over upstream. Gameplay still uses the CPU for market calculations. The historical results below belong to the upstream patch. See [paired builds](docs/BENCHMARKING.md#主线与候选的双补丁验证), [CUDA checks](docs/BENCHMARKING.md#cuda-市场计算实验) and [results](docs/RESULTS.md#队列与-cpugpu-混合实验) in Chinese.
+> **Experimental branch**　Includes optional in-game CUDA market computation, CPU controls, per-process VRAM sampling and construction indexes. GPU results require an experimental build and an explicitly selected benchmark mode. Default gameplay remains unchanged. Historical results below belong to upstream. See [live tests](docs/BENCHMARKING.md#实机-cuda-市场计算) and [results](docs/RESULTS.md#实机-cuda-与显存对照) in Chinese.
 
 V3 Performance uses MinHook to optimize thread scheduling, rendering at Speed 5 and simulation work at runtime. It targets late-game slowdowns, especially weekly construction updates in large modded campaigns.
 
