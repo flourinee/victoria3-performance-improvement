@@ -18,7 +18,7 @@
 
 ---
 
-> **CUDA 实验分支**　支持单机市场需求采样和 GPU 批量回放。游戏运行时继续在 CPU 上计算。下方历史成绩来自上游版本。参阅[构建与复现](docs/BENCHMARKING.md#cuda-市场计算实验)和[独立测试结果](docs/RESULTS.md#cuda-市场批量回放)。
+> **队列与 CPU/GPU 实验分支**　提供可选建造索引优化、单机市场采样和 CPU/GPU 混合回放。连续计数的五档离线混合测试为主线的 1.143 倍。无 Mod 实机对照尚未证明整局提速。游戏市场计算仍在 CPU 上完成。下方历史成绩来自上游。参阅[构建与复现](docs/BENCHMARKING.md#主线与候选的双补丁验证)、[GPU 自检](docs/BENCHMARKING.md#cuda-市场计算实验)和[实验结果](docs/RESULTS.md#队列与-cpugpu-混合实验)。
 
 面向 Steam 正版《维多利亚 3》`1.15.3`（Windows x64）的轻量原生性能优化模块。通过 MinHook 在游戏运行时优化线程调度、五速渲染和模拟计算，减少后期大型 Mod 存档的周结算卡顿。
 

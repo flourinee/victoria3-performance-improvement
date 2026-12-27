@@ -59,6 +59,53 @@ python -B scripts/benchmark.py tuned --cuda-capture --game-dir "<Victoria 3>" --
 - `unique` 对有效输入字节建立精确索引，哈希冲突仍逐字节比较，输出按原位展开。建表耗时单列。仅同一批次复用。
 - `scenario` 保持每条请求的其余输入不变，仅在首个替代品原订单变化量和该值加 1.00000 两种情景之间切换。每条上行 8 字节，下行 48 字节，包含同步。计算前已准备好初始状态。真实游戏尚未证实能复用同样的批次和输入。
 
+## 主线与候选的双补丁验证
+
+这些实验以 NoFires 主线默认补丁为性能对照。先做离线正确性检查，再决定是否进入游戏测量。上游的未启用补丁对启用补丁流程继续用于默认配置的兼容性验证。所有原始输入、安装清单、程序、日志和样本保留在各自的 `.local/`。
+
+### 五个存档的离线队列对照
+
+1. 固定主线提交，用独立、干净的 Git 工作树保存源码。在两端使用相同的 UCRT64 C++20 编译器。按[存档说明](save/README.md)获取五份真实文件，133 字节的 LFS 指针不能作为输入。此步骤不需要安装 Mod。
+2. [queue_fixtures.py](../scripts/queue_fixtures.py) 按年份校验 .v3 哈希。1894、1902 取 ZIP 中同名文件，另外三档使用本地 Rakaly CLI 0.8.29 转换。解析器仅接受这五份存档的队列布局。按国家区分政府和私人队列，保留条目次序，忽略 identity 内层的州。只有明确标记 valid_construction=yes 的条目被模型计入。这个近似不能替代运行时有效性证据。
+3. [queue_bench.py](../scripts/queue_bench.py) 从两个工作树包含实际的队列头文件，编译同一份[独立驱动](../native/economy/queue_replay.cpp)。每个国家使用新一代索引，分别构造单队列和本国合计。先用朴素计数检查逐键结果。再分别测只建表和每 16 行查询一次、翻转再还原的混合负载。查询节奏是压力模型。没有从存档虚构海外引用关系。
+
+~~~powershell
+git worktree add --detach .local/upstream 5e9bb1567292f15cc8b0dba55f32b0c54b77f873
+python -B scripts/queue_fixtures.py --saves docs/save --decoder "<Rakaly CLI 路径>"
+python -B scripts/queue_bench.py --main .local/upstream --rounds 10
+~~~
+
+计时包含索引维护和实际执行的回退判断。按主线、候选、候选、主线交替，每档取配对加速比中位数，五档等权几何平均。control 使用同一个主线程序对测，runs 为连续计数，ranges 为区间复用，both 同时开启。报告保留在 `.local/queue-results.json`，包括各轮微秒数、输入摘要、编译器与头文件哈希。缺档或核对失败则中止。repeated 和 churn 单列模拟 64 段含重复引用的翻转，不参与五档得分。
+
+### 队列实验开关
+
+- `./build.ps1 -QueueRuns` 在 [QueueCountIndex 和 MultiOwnerCountIndex](../native/economy/queue_eval_fast.hpp) 首次扫描至少 256 项的队列时局部合并连续有效键。换键或结束时调用原有 add_count，不合并实体、不改变地址、建造顺序或状态翻转。
+- `./build.ps1 -QueueRanges` 在至少 8 段时缓存上次查询所在的半开地址区间及所属国家和引用倍数。命中必须同时满足步长余数、代次、国家数与区间数。重建索引时失效。跨区间、不同对齐和新增国家均重新检查。
+- 两个编译选项可组合。它们只替换已有 queue_eval_fast 内部实现，沿用 bit 61 的角色与作用域检查，不占用退役位，不改变默认构建。每次构建前先保存需要的 dist 副本。运行 `python -B -m unittest tests.bootstrap` 验证对应构建。
+- 诊断版加上 `-TaskTiming` 后，在有引擎跟踪时额外生成 `engine.csv.queue`，原 75 列不变。检查进程 ID、单队列与国家扫描、翻转、失效、长扫描次数、减少的累加次数和区间复用次数。该文件用于诊断，不能用于正式计时。常规运行的诊断摘要也会标记实验计数。只看到旧队列总命中无法证明新路径运行过。
+
+### 无 Mod 实机对照
+
+[compare_patches.py](../scripts/compare_patches.py) 支持两个都启用补丁的自选存档运行。先在代码干净、来源可核验的工作树分别构建并记录两个完整提交，固定六个文件的哈希。提交号由操作者提供，脚本核验各自构建产物。默认只允许任务 DLL 发生变化。如确实需要其他差异，重复传入 `--allow` 声明全部变动模块。保留每次安装对应的 dist 与独立游戏目录，不覆盖已有的第三方入口。
+
+~~~powershell
+python -B scripts/compare_patches.py pin "<主线 dist>" "<主线完整提交号>" "<候选 dist>" "<候选完整提交号>" | Set-Content .local/pins.json -Encoding utf8
+python -B scripts/compare_patches.py pair .local/pins.json "<A 目录>" "<B 目录>"
+python -B scripts/compare_patches.py abba .local/pins.json "<A1>" "<B1>" "<B2>" "<A2>"
+~~~
+
+按本页自选存档方法，在每个工作树对自己的 dist 使用 tuned，A 为主线，B 为候选。选同一无 Mod 存档和设置，固定实际挂载 DLC、图形后端和线程数，有画面五速 120 日，关闭采样。测量时禁止启动其他游戏或并行运行 tests.bootstrap，它会创建同名测试进程。ABBA 支持多个四轮组，检查重复记录、跨轮条件、检查点模拟哈希和错误多重集。输入或运行证据不全时退出码 2，模拟或错误不符时退出码 1 且不输出有效倍率。
+
+总耗时采用 481 个连续时点的首尾差。复用 mp_compare.pace 报告周结算 00 至 06 时和跨月 18 至 06 时区间，日志合并的时点单列。局部停顿已经包含在总耗时内。根据独立重复结果判定，配对方向不一致时报告证据不足。发布默认配置前，仍需通过原有 compare.py 的标准验证和保存后停用补丁读档检查。
+
+### CPU 与 GPU 共用的增量结构
+
+[Resident 与 Journal](../native/cuda/market_resident.hpp) 分离不变数据和订单变化。固定槽保存基价、权重、上下限、需求差、原始裁剪结果与当前权重。变化记录保存请求序号、紧凑值数组起点和行掩码，每个请求只出现一次。变化值是替换后的完整增量，按置位行号升序输入。分母变化后重新归一化整个请求。原始需求、商品顺序、目标、限制、除数或归属改变时必须重建。
+
+[Hybrid](../native/cuda/market_hybrid.cuh) 把按序排列的请求分成 GPU 前缀和 CPU 后缀。固定分工贯穿同一代。GPU 异步接收变化行时 CPU 并行处理其余部分。两边完成、代号核验后才按原序发布输出。首次提交后，生产端若能保证下轮槽位、行掩码及次序完全相同，可以使用同代的 Pattern 重传数值。形状改变时建立新 Journal，旧令牌立即失效。该实验对象要求单一调用方串行管理，不能让其他线程无同步地更改代号。异常后丢弃未提交结果，重新绑定新一代。
+
+运行本页 CUDA 自检和回放即可看到 resident 和 pattern 两组。one 表示每个请求改任意一行，sparse 每 16 个请求取一个并改其全部行，dense 改所有行。三组在原值和加一个定点单位之间交替。cpu、gpu、split 分别表示 CPU 全算、GPU 全算和前 75% 请求交 GPU。resident 包含每轮建立索引、打包和回传，pattern 单列连续数值准备成本 gather_us，另报初次绑定与首轮成本。CPU 和 GPU 均可复用同一份预计算。它们是独立进程的情景实验，游戏仍由 CPU 提交结果。
+
 ## 场景与输入
 
 首页展示的是 **v0.4.1 在 DX11 下的五组 120 天实测**。[开发测试存档](save/README.md)通过 Git LFS 按需下载。仓库不提供游戏、Mod 副本或原始运行目录。只克隆仓库可以跑离线单测，无法直接重跑全部历史场景。
