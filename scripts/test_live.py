@@ -1,0 +1,41 @@
+"""Exercise the optional live worker in a fixture process, with no game attached."""
+import argparse
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+from live_stats import MODES
+
+
+def run_worker(exe, trace, mode):
+    env = os.environ.copy()
+    env.update(V3PERF_LIVE_MARKET=mode, V3PERF_LIVE_DEVICE='0',
+               V3PERF_TEST_TRACE=str(trace))
+    subprocess.run([exe], check=True, timeout=45, env=env)
+    rows = Path(str(trace)+'.live').read_text(encoding='ascii').splitlines()
+    fields = dict(field.split('=', 1) for field in rows[-1].split())
+    if (fields['mode'] != mode or int(fields['error']) or int(fields['mismatch']) or
+            int(fields['shadow' if mode.endswith('verify') else 'applied']) < 8000):
+        raise ValueError(f'Worker check failed: {mode}')
+    if not mode.endswith('cpu') and int(fields['published']) == 0:
+        raise ValueError('No CUDA output')
+    print(f"PASS {mode} matches={fields['matches']} published={fields['published']}")
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--capture', type=Path, action='append', default=[])
+    args=parser.parse_args()
+    local=Path(__file__).resolve().parents[1]/'.local'
+    exe=local/'live_driver_test.exe'
+    subprocess.run([exe], check=True, timeout=120)
+    for path in args.capture:
+        subprocess.run([exe,path],check=True,timeout=120)
+    with tempfile.TemporaryDirectory(dir=local) as folder:
+        for mode in MODES:
+            run_worker(local/'live_worker_test.exe',Path(folder)/mode,mode)
+
+
+if __name__ == '__main__':
+    main()

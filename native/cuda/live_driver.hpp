@@ -12,7 +12,10 @@ struct Driver {
     CUdevice device{};
     CUcontext ctx{};
     CUmodule module{};
-    CUfunction function{};
+    CUfunction function{}, compact{};
+    PacketHeader* packed{};
+    Totals* totals{};
+    size_t upload{}, download{};
     CUstream stream{};
     CUdeviceptr keys{}, outputs{};
     Key* host{};
@@ -50,22 +53,57 @@ struct Driver {
             ok(p_cuDevicePrimaryCtxRetain(&ctx,device)) && ok(p_cuCtxSetCurrent(ctx)) &&
             ok(p_cuModuleLoadData(&module,market_ptx)) &&
             ok(p_cuModuleGetFunction(&function,module,"prepare_market")) &&
+            ok(p_cuModuleGetFunction(&compact,module,"prepare_orders")) &&
             ok(p_cuStreamCreate(&stream,CU_STREAM_NON_BLOCKING)) &&
             ok(p_cuMemAlloc(&keys,capacity*sizeof(Key))) &&
             ok(p_cuMemAlloc(&outputs,capacity*sizeof(Basis))) &&
             ok(p_cuMemAllocHost(reinterpret_cast<void**>(&host),capacity*sizeof(Key))) &&
-            ok(p_cuMemAllocHost(reinterpret_cast<void**>(&results),capacity*sizeof(Basis)));
+            ok(p_cuMemAllocHost(reinterpret_cast<void**>(&results),capacity*sizeof(Basis))) &&
+            ok(p_cuMemAllocHost(reinterpret_cast<void**>(&packed),capacity*sizeof(Key))) &&
+            ok(p_cuMemAllocHost(reinterpret_cast<void**>(&totals),
+                               capacity*(sizeof(Totals)+max_rows*sizeof(Pair))));
     }
-    bool run(unsigned n) noexcept {
+    bool run(unsigned n,bool orders=false) noexcept {
+        if(!stream || !n || n>capacity)return false;
         void* args[]={&keys,&outputs,&n};
-        return stream && n && n<=capacity &&
-            ok(p_cuMemcpyHtoDAsync(keys,host,n*sizeof(Key),stream)) &&
-            ok(p_cuLaunchKernel(function,(n+63)/64,1,1,64,1,1,0,stream,args,nullptr)) &&
-            ok(p_cuMemcpyDtoHAsync(results,outputs,n*sizeof(Basis),stream)) &&
-            ok(p_cuStreamSynchronize(stream));
+        unsigned used=0;
+        for(unsigned i=0;i<n;i++){
+            if(!host[i].count || host[i].count>max_rows){error=-7;return false;}
+            if(orders) {
+                const auto count=unsigned(host[i].count);
+                packed[i]={host[i].divisor,used,count};
+                auto rows=reinterpret_cast<Fixed*>(packed+n);
+                std::memcpy(rows+used,host[i].rows,count*sizeof(Fixed));
+                used+=count;
+            }
+        }
+        upload=orders?n*sizeof(PacketHeader)+used*sizeof(Fixed):n*sizeof(Key);
+        download=orders?n*sizeof(Totals)+used*sizeof(Pair):n*sizeof(Basis);
+        const void* src=orders?static_cast<void*>(packed):static_cast<void*>(host);
+        void* dst=orders?static_cast<void*>(totals):static_cast<void*>(results);
+        if(!ok(p_cuMemcpyHtoDAsync(keys,src,upload,stream)) ||
+           !ok(p_cuLaunchKernel(orders?compact:function,(n+63)/64,1,1,64,1,1,0,stream,args,nullptr)) ||
+           !ok(p_cuMemcpyDtoHAsync(dst,outputs,download,stream)) ||
+           !ok(p_cuStreamSynchronize(stream)))return false;
+        if(orders){
+            const auto pairs=reinterpret_cast<const Pair*>(totals+n);
+            for(unsigned i=0;i<n;i++){
+                auto& v=results[i];
+                const auto& t=totals[i];
+                v.sum=t.sum;v.total=t.total;v.next_sum=t.next_sum;v.next_total=t.next_total;
+                for(unsigned j=0;j<packed[i].count;j++){
+                    const auto& x=pairs[packed[i].first+j];
+                    v.rows[j].clamped=x.clamped;
+                    v.rows[j].next=x.next;
+                }
+            }
+        }
+        return true;
     }
     ~Driver() {
         if(stream) p_cuStreamSynchronize(stream);
+        if(totals) p_cuMemFreeHost(totals);
+        if(packed) p_cuMemFreeHost(packed);
         if(results) p_cuMemFreeHost(results);
         if(host) p_cuMemFreeHost(host);
         if(outputs) p_cuMemFree(outputs);

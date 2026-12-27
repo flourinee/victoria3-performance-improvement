@@ -35,7 +35,11 @@ void check(unsigned n, bool full
 #endif
     }
 #ifdef V3_DRIVER_TEST
-    assert(gpu.run(n));
+    assert(gpu.run(n,full));
+    size_t rows=0;
+    for(unsigned i=0;i<n;i++) rows+=keys[i].count;
+    assert(gpu.upload==(full ? n*sizeof(PacketHeader)+rows*sizeof(Fixed) : n*sizeof(Key)));
+    assert(gpu.download==(full ? n*sizeof(Totals)+rows*sizeof(Pair) : n*sizeof(Basis)));
     std::memcpy(actual,gpu.results,n*sizeof(Basis));
 #endif
     for(unsigned i=0;i<n;i++) {
@@ -43,7 +47,8 @@ void check(unsigned n, bool full
         assert(p.from_request(input[i]));
         Basis cpu{};
         cpu.prepare(keys[i]);
-        assert(!std::memcmp(&cpu,actual+i,offsetof(Basis,rows)+sizeof(Basis::Value)*p.key.count));
+        if(full) assert(cpu.same_orders(actual[i],unsigned(p.key.count)));
+        else assert(!std::memcmp(&cpu,actual+i,offsetof(Basis,rows)+sizeof(Basis::Value)*p.key.count));
         const auto res=full ? actual[i].select(p.changes.target) : actual[i].finish(p.key,p.changes);
         assert(!std::memcmp(&res,expected+i,sizeof(Result)));
         // Rotate target membership and reuse the same table. Keep orders
@@ -79,6 +84,9 @@ int main(int argc,char** argv){
 #ifdef V3_DRIVER_TEST
     Driver gpu;
     assert(gpu.init(0));
+    assert(!gpu.run(0,true) && !gpu.run(size+1,true));
+    gpu.host[0]={};
+    assert(!gpu.run(1,true));
 #endif
     for(unsigned first=0; first<count;first+=size){
         const unsigned n=count-first<size ? count-first : size;

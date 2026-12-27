@@ -65,6 +65,14 @@ struct Probe {
         return true;
     }
 };
+// The packet is a dense array of n headers followed by all active rows.
+// Offsets count rows, not bytes. No native pointers cross the device boundary.
+struct PacketHeader { I divisor; unsigned first, count; };
+struct Totals { U sum, total, next_sum, next_total; };
+struct Pair { I clamped, next; };
+struct KeyView { I divisor; unsigned count; const Fixed* rows; };
+static_assert(sizeof(PacketHeader)==16 && sizeof(Totals)==32 && sizeof(Pair)==16);
+
 struct Basis {
     struct Value {
         U diff;
@@ -74,13 +82,18 @@ struct Basis {
     Value rows[max_rows];
 
     // Fixed-point operations are shared with the shipping CPU implementation.
-    V3_BASIS_HD void prepare(const Key& key) noexcept {
+    template<class Input>
+    V3_BASIS_HD void prepare(const Input& key) noexcept {
         using namespace market;
         sum=total=next_sum=next_total=0;
         for(unsigned j=0;j<key.count;++j) {
             const Fixed& r=key.rows[j];
             auto& v=rows[j];
-            v.diff=U(r.original)-U(fixed_div_100k(r.state,key.divisor));
+            // The measured divisor 200000 reduces to truncation by two only
+            // inside the original safe-product branch. Keep every other path.
+            const I term=(key.divisor==200000 && U(r.state)+kDivSafeBias<=kDivSafeSpan)
+                ? r.state/2 : fixed_div_100k(r.state,key.divisor);
+            v.diff=U(r.original)-U(term);
             v.low=fixed_mul_100k(r.weight,r.minimum);
             v.high=fixed_mul_100k(r.weight,r.maximum);
             const I p=price_product(I(v.diff),std::int16_t(r.price));
@@ -105,6 +118,13 @@ struct Basis {
             }
             next_total+=U(v.next);
         }
+    }
+    bool same_orders(const Basis& b, unsigned count) const noexcept {
+        if(sum!=b.sum || total!=b.total || next_sum!=b.next_sum || next_total!=b.next_total)
+            return false;
+        for(unsigned i=0;i<count;i++)
+            if(rows[i].clamped!=b.rows[i].clamped || rows[i].next!=b.rows[i].next) return false;
+        return true;
     }
     // With the order vector in the key, the GPU owns both normalizations.
     // Only the current target mask is reduced in the synchronous callback.

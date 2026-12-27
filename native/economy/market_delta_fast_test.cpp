@@ -1,6 +1,12 @@
 #include "market_delta_fast.hpp"
 #include "../cuda/market_batch.hpp"
 #include "../cuda/live_basis.hpp"
+#ifdef V3_LIVE_WORKER_TEST
+#include "../cuda/live_market.hpp"
+#include "../scheduling/session_reset.hpp"
+#include <chrono>
+#include <cstdlib>
+#endif
 
 #include <array>
 #include <atomic>
@@ -1048,9 +1054,80 @@ void test_gates_and_concurrency() {
     assert(passed.load() == 8);
 }
 
+#ifdef V3_LIVE_WORKER_TEST
+void test_live_worker() {
+    namespace live = v3::cuda_market::live;
+    using namespace std::chrono_literals;
+    static unsigned char role=0;
+    std::vector<FakeGood> goods(8);
+    for (int j=0;j<8;j++) goods[j].init(j,short(3+j*7));
+    FakeGoodsMgr mgr;
+    mgr.init(goods);
+    FakeNeed need;
+    need.entries.resize(8);
+    for(int j=0;j<8;j++)need.entries[j].init(75000,1000,120000+j,goods[j].raw);
+    need.finalize();
+    FakeGoodsMap orig,state,delta;
+    orig.init_alloc(8);
+    state.init_alloc(8);
+    delta.init_alloc(8);
+    for (int j=0;j<8;j++) {
+        orig.set_entry(j,100000+1000*j);
+        state.set_entry(j,25000+100*j);
+        delta.set_entry(j,j==2?120000:0);
+    }
+    const auto* name=std::getenv("V3PERF_LIVE_MARKET");
+    assert(name);
+    const bool shadow=std::strstr(name,"verify")!=nullptr;
+    live::start(&role);
+    auto query=[&](unsigned target) {
+        live::Trial trial{};
+        NeedDeltaOut out{};
+        bool applied=live::try_compute(trial,&out,goods[target].raw,need.raw,
+                                       delta.raw,orig.raw,state.raw,mgr.raw,200000);
+        if(!applied && !trial.check) return false;
+        auto reference=oracle_10434d0(goods[target].raw,need,delta,orig,state,8,200000);
+        assert(applied!=shadow && trial.check==shadow);
+        assert_out_eq(applied?out:trial.prediction,reference);
+        if(trial.check)live::verify(trial,reference);
+        return true;
+    };
+    auto warm=[&]{
+        for(int i=0;i<10000;i++){
+            if(query(2))return;
+            std::this_thread::sleep_for(1ms);
+        }
+        assert(false && "No live results");
+    };
+    warm();
+    __atomic_store_n(&role,1,__ATOMIC_RELEASE); assert(!query(1));
+    __atomic_store_n(&role,2,__ATOMIC_RELEASE); assert(!query(2));
+    __atomic_store_n(&role,0,__ATOMIC_RELEASE);
+    ++v3::session_reset::g_session_gen;
+    warm();
+    store_pod<std::int64_t>(need.entries[0].raw+0x10,60000);
+    warm();  // identical hash, different clamp
+    delta.set_entry(0,500000);
+    warm();
+    std::this_thread::sleep_for(20ms);
+    std::atomic<int> verified{};
+    std::vector<std::thread> readers;
+    for(int t=0;t<8;t++)readers.emplace_back([&,t]{
+        for(int j=0;j<1024;j++) if(query((j+t)&7))++verified;
+    });
+    for(auto& thread:readers)thread.join();
+    assert(verified.load()>8000);
+    live::report();
+}
+#endif
+
 } // namespace
 
 int main() {
+#ifdef V3_LIVE_WORKER_TEST
+    test_live_worker();
+    return 0;
+#endif
     test_fixed_math();
     test_10434d0_exact_and_edges();
 #ifdef V3_PROFILE

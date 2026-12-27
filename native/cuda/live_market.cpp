@@ -31,6 +31,7 @@ Counts counters[128]{};
 std::atomic<U> pending[words]{};
 std::atomic<U> batches{}, published{}, collisions{}, mismatch{}, checked{}, rejected{},
                slowest_us{}, transfer_us{}, largest{}, batch_items{};
+std::atomic<U> upload_bytes{},download_bytes{},local_answers{};
 std::atomic<int> failure{};
 std::atomic<bool> active{};
 Mode mode=Mode::off;
@@ -88,8 +89,10 @@ unsigned collect(Driver& driver,Work* work,unsigned& cursor) noexcept {
 bool batch(Driver& driver,Work* work,unsigned n) noexcept {
     LARGE_INTEGER a{},b{};
     QueryPerformanceCounter(&a);
-    if(!driver.run(n)) { disable(driver.error);return false; }
+    if(!driver.run(n,full)) { disable(driver.error);return false; }
     QueryPerformanceCounter(&b);
+    upload_bytes.fetch_add(driver.upload,std::memory_order_relaxed);
+    download_bytes.fetch_add(driver.download,std::memory_order_relaxed);
     U us=U(b.QuadPart-a.QuadPart)*1000000/U(frequency.QuadPart);
     batches.fetch_add(1,std::memory_order_relaxed);
     batch_items.fetch_add(n,std::memory_order_relaxed);
@@ -104,7 +107,8 @@ bool batch(Driver& driver,Work* work,unsigned n) noexcept {
             oracle.prepare(driver.host[i]);
             checked.fetch_add(1,std::memory_order_relaxed);
             const auto bytes=offsetof(Basis,rows)+driver.host[i].count*sizeof(Basis::Value);
-            if(std::memcmp(&oracle,driver.results+i,bytes)!=0){
+            if(full ? !oracle.same_orders(driver.results[i],unsigned(driver.host[i].count))
+                    : std::memcmp(&oracle,driver.results+i,bytes)!=0){
                 mismatch.fetch_add(1,std::memory_order_relaxed);
                 disable(-2);return false;
             }
@@ -239,7 +243,18 @@ bool try_compute(Trial& trial,Result* out,const unsigned char* good,const unsign
     if(!p.changes.changed)c.zero.fetch_add(1,std::memory_order_relaxed);
     if(full)p.include_orders();
     if(!lookup(p,g,trial.prediction,c)){
-        c.misses.fetch_add(1,std::memory_order_relaxed);return false;
+        c.misses.fetch_add(1,std::memory_order_relaxed);
+        // Full mode has already collected every input. Do not walk the game
+        // objects twice when a GPU result is pending or the bucket is busy.
+        if(!full || !current(g))return false;
+        Basis cold;
+        cold.prepare(p.key);
+        trial.prediction=cold.select(p.changes.target);
+        if(!current(g))return false;
+        local_answers.fetch_add(1,std::memory_order_relaxed);
+        if(mode==Mode::verify){trial.generation=g;trial.check=true;return false;}
+        *out=trial.prediction;
+        return true;
     }
     if(!current(g)){c.stale.fetch_add(1,std::memory_order_relaxed);return false;}
     c.matches.fetch_add(1,std::memory_order_relaxed);
@@ -275,12 +290,13 @@ void report() noexcept {
         "misses=%llu matches=%llu shadow=%llu applied=%llu busy=%llu waiting=%llu submitted=%llu "
         "bypass=%llu stale=%llu zero=%llu rows=%llu changed=%llu collisions=%llu batches=%llu "
         "items=%llu published=%llu max_batch=%llu total_us=%llu max_us=%llu checked=%llu "
-        "mismatch=%llu rejected=%llu\n",
+        "mismatch=%llu rejected=%llu h2d=%llu d2h=%llu cold=%llu\n",
         GetCurrentProcessId(),GetTickCount64(),full?"full-":"",mode==Mode::cpu?"cpu":mode==Mode::gpu?"gpu":"verify",
         device,unsigned(active.load()),failure.load(),session_reset::generation(),requests,misses,
         matches,shadow,applied,busy,waiting,submitted,bypass,stale,zero,rows,changed,
         collisions.load(),batches.load(),batch_items.load(),published.load(),largest.load(),
-        transfer_us.load(),slowest_us.load(),checked.load(),mismatch.load(),rejected.load());
+        transfer_us.load(),slowest_us.load(),checked.load(),mismatch.load(),rejected.load(),
+        upload_bytes.load(),download_bytes.load(),local_answers.load());
     DWORD written{};
     if(n>0 && size_t(n)<sizeof(line)) WriteFile(trace,line,DWORD(n),&written,nullptr);
 }
