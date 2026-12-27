@@ -6,6 +6,9 @@
 #include <cstdint>
 #include <cstring>
 #include "market_delta_fast.hpp"
+#ifdef V3_LIVE_MARKET
+#include "../cuda/live_market.hpp"
+#endif
 #ifdef V3_PROFILE
 #include "../cuda/market_capture.hpp"
 #endif
@@ -93,6 +96,9 @@ NeedDeltaOut* WINAPI on_10434d0(NeedDeltaOut* out,
         reinterpret_cast<std::uintptr_t>(image));
     std::uint8_t mp_flag = __atomic_load_n(image + kRvaMpFlag, __ATOMIC_RELAXED);
     auto eval = &eval_10434d0_fast<false>;
+#ifdef V3_LIVE_MARKET
+    const bool single = mp_flag == 0;
+#endif
 #ifdef V3_PROFILE
     auto* capture = !mp_flag ? cuda_market::recording.load(std::memory_order_acquire) : nullptr;
     const auto generation = capture ? session_reset::generation() : 0;
@@ -108,7 +114,17 @@ NeedDeltaOut* WINAPI on_10434d0(NeedDeltaOut* out,
         const unsigned char* const mgr = mgr_pp ? *mgr_pp : nullptr;
         const std::int64_t global_div = __atomic_load_n(
             reinterpret_cast<const std::int64_t*>(image + kRvaGlobalDiv), __ATOMIC_RELAXED);
+#ifdef V3_LIVE_MARKET
+        cuda_market::live::Trial trial{};
+        if (single && cuda_market::live::try_compute(trial,out,good,need,delta,orig,state_s,mgr,global_div)) {
+            record_hit(g_fast_10434d0, tl_pending_10434d0);
+            return out;
+        }
+#endif
         if (eval(out, good, need, delta, orig, state_s, mgr, global_div, &tl_scratch)) {
+#ifdef V3_LIVE_MARKET
+            if (trial.check) cuda_market::live::verify(trial,*out);
+#endif
             record_hit(g_fast_10434d0, tl_pending_10434d0);
 #ifdef V3_PROFILE
             if (capture)
@@ -240,6 +256,12 @@ bool prepare(unsigned char* base, bool enabled) {
     }
     return true;
 }
+
+#ifdef V3_LIVE_MARKET
+void start_live() noexcept {
+    if (image && orig_10434d0) cuda_market::live::start(image + kRvaMpFlag);
+}
+#endif
 
 void stats(unsigned long long* out) {
     if (!out) return;

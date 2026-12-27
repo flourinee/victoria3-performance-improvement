@@ -1,5 +1,6 @@
 #include "market_delta_fast.hpp"
 #include "../cuda/market_batch.hpp"
+#include "../cuda/live_basis.hpp"
 
 #include <array>
 #include <atomic>
@@ -530,6 +531,18 @@ void test_10434d0_exact_and_edges() {
         if (packed) {
             assert(v3::cuda_market::valid(sample));
             assert_out_eq(v3::cuda_market::evaluate(sample), exp);
+            namespace live = v3::cuda_market::live;
+            live::Probe item{};
+            assert(item.from_request(sample));
+            live::Basis basis{};
+            basis.prepare(item.key);
+            assert_out_eq(basis.finish(item.key,item.changes),exp);
+            auto key=item.key;
+            key.rows[0].minimum ^= 1;
+            assert(key.hash()==item.key.hash() && !key.matches(item.key));
+            item.include_orders();
+            basis.prepare(item.key);
+            assert_out_eq(basis.select(item.changes.target),exp);
             sample.rows[0].target = 2;
             assert(!v3::cuda_market::valid(sample));
         }

@@ -39,8 +39,10 @@ inline bool valid(const Request& r) noexcept {
     return true;
 }
 
-// Only called in the same read scope as a successful CPU evaluation.
-inline bool snapshot(Request& dst, const unsigned char* good, const unsigned char* need,
+// Copy exactly the fields consumed by the scalar calculation. Invoke in
+// the same native read scope; no callback retains any native address.
+template<class Sink>
+inline bool read_rows(Sink& dst, const unsigned char* good, const unsigned char* need,
                      const unsigned char* delta, const unsigned char* orig,
                      const unsigned char* state, const unsigned char* mgr, I divisor) noexcept {
     using namespace market;
@@ -53,14 +55,12 @@ inline bool snapshot(Request& dst, const unsigned char* good, const unsigned cha
     MapView o{}, s{}, d{};
     if (!entries || !load_map_view(orig, o) || !load_map_view(state, s) ||
         !load_map_view(delta, d)) return false;
-    dst = {};
-    dst.divisor = divisor;
-    dst.count = unsigned(n);
+    dst.begin(divisor, unsigned(n));
     for (int j = 0; j < n; ++j) {
         const auto* e = entries + j * 0x28;
         const auto* sub = load_pod<const unsigned char*>(e + 0x20);
         if (!sub) return false;
-        auto& r = dst.rows[j];
+        Row r{};
         const int g = load_pod<int>(sub + 0x10);
         if (g >= 0 && g < goods) {
             r.original = o.get_checked(g);
@@ -72,7 +72,23 @@ inline bool snapshot(Request& dst, const unsigned char* good, const unsigned cha
         r.maximum = load_pod<I>(e + 0x08);
         r.price = load_pod<std::int16_t>(sub + 0x44);
         r.target = sub == good;
+        dst.put(unsigned(j),r);
     }
     return true;
+}
+
+inline bool snapshot(Request& dst, const unsigned char* good, const unsigned char* need,
+                     const unsigned char* delta, const unsigned char* orig,
+                     const unsigned char* state, const unsigned char* mgr, I divisor) noexcept {
+    struct Sink {
+        Request& out;
+        void begin(I div,unsigned count) noexcept {
+            out={};
+            out.divisor=div;
+            out.count=count;
+        }
+        void put(unsigned j,const Row& r) noexcept { out.rows[j]=r; }
+    } sink{dst};
+    return read_rows(sink,good,need,delta,orig,state,mgr,divisor);
 }
 } // namespace v3::cuda_market

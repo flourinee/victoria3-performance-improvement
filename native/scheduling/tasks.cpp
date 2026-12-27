@@ -8,6 +8,9 @@
 #include <cstring>
 #include "queue.hpp"
 #include "features.hpp"
+#ifdef V3_LIVE_MARKET
+#include "../cuda/live_market.hpp"
+#endif
 #include "session_reset.hpp"
 #include "join_transfer.hpp"
 #include "../diag_log.hpp"
@@ -95,6 +98,9 @@ std::size_t pool_summary(char*, std::size_t);
 #endif
 }
 namespace v3::market_delta_fast {
+#ifdef V3_LIVE_MARKET
+void start_live() noexcept;
+#endif
 bool prepare(unsigned char*, bool);
 void stats(unsigned long long*);
 #ifdef V3_PROFILE
@@ -404,6 +410,9 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
     }
     active_extensions.store(extensions, std::memory_order_release);
     v3::migration::activate_lookup();
+#ifdef V3_LIVE_MARKET
+    if (record && mode == feature::player) v3::market_delta_fast::start_live();
+#endif
     if (mode & feature::pool) pool_active.store(true, std::memory_order_release);
     return TRUE;
 }
@@ -449,6 +458,9 @@ extern "C" __declspec(dllexport) void WINAPI V3ExtraStats(unsigned long long* ou
     v3::gui_update_fast::stats(out + 22);
     v3::cnpm_fast::stats(out + 24);
     v3::market_delta_fast::stats(out + 26);
+#ifdef V3_LIVE_MARKET
+    v3::cuda_market::live::report();
+#endif
     v3::supply_astar_fast::stats(out + 30);
     v3::pop_set_fast::stats(out + 34);
     v3::queue_eval_fast::stats(out + 38);
