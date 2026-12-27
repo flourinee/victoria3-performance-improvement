@@ -1,0 +1,77 @@
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+import compare
+import compare_patches as cp
+from tests.test_compare_custom import make_run
+from v3 import digest
+
+
+class PatchPairTest(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.a, self.b = root/'main', root/'test'
+        builds = []
+        for code, folder in zip('ab', (self.a, self.b)):
+            meta = make_run(folder, True)
+            for name in ('input_content.json', 'content_load.json'):
+                (folder/name).write_text('{"enabledMods":[]}')
+            log = folder/'logs/debug.log'
+            log.write_text(log.read_text().replace('Example mod|1.0\n', ''))
+            meta['content_sha256'] = digest(folder/'input_content.json')
+            meta['queue_sha256'] = meta['files_verified'][cp.QUEUE] = code*64
+            (folder/'run.json').write_text(json.dumps(meta))
+            builds.append(dict(commit=code*40, files=meta['files_verified']))
+        self.builds = cp.pairing(*builds, [cp.QUEUE])
+
+    def check(self):
+        return cp.compare_enabled(self.a, self.b, self.builds)
+
+    def test_pair_keeps_old_comparator_strict(self):
+        self.assertEqual(self.check()['speedup'], 1.0)
+        with self.assertRaises(ValueError):
+            compare.compare(self.a, self.b)
+        with self.assertRaises(ValueError):
+            cp.compare_enabled(self.b, self.a, self.builds)
+        self.builds['allow'] = []
+        with self.assertRaises(ValueError):
+            self.check()
+
+    def test_reject_unmatched_or_inactive(self):
+        path = self.b/'run.json'
+        meta = json.loads(path.read_text())
+        for change in (dict(pid=123), dict(task_mode=1), dict(session_active=False),
+                       dict(cuda_capture=True), dict(visible=True),
+                       dict(command=meta['command']+['-nographics']),
+                       dict(files_verified=self.builds['main']['files'])):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                path.write_text(json.dumps(meta | change))
+                self.check()
+        path.write_text(json.dumps(meta))
+        (self.b/'engine.csv.market').touch()
+        with self.assertRaises(ValueError):
+            self.check()
+
+    def test_invalid_simulation_or_errors_suppress_speedup(self):
+        log = self.b/'logs/error.log'
+        log.write_text('[12:00:00]bad\n')
+        meta = self.b/'run.json'
+        meta.write_text(json.dumps(json.loads(meta.read_text()) | dict(error_log_sha256=[digest(log)])))
+        self.assertIsNone(self.check()['speedup'])
+        save = self.b/'save games/autosave.v3'
+        save.write_bytes(save.read_bytes().replace(b'population=45', b'population=46'))
+        self.assertFalse(self.check()['same_simulation'])
+
+    def test_reject_stale_engine_data_and_different_workers(self):
+        log = self.b/'logs/debug.log'
+        old = log.read_text()
+        log.write_text(old.replace('Spawning 4', 'Spawning 8'))
+        with self.assertRaises(ValueError):
+            self.check()
+        log.write_text(old)
+        csv = self.b/'engine.csv'
+        csv.write_text(csv.read_text()+',0')
+        with self.assertRaises(ValueError):
+            self.check()
