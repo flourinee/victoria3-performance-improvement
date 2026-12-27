@@ -393,9 +393,11 @@ def prepare_custom(save, user_dir, folder):
 
 
 def replay(profile, navy_copy=False, *, vulkan=False, late=False, war=None, year=None,
-           game_dir=None, save=None, user_dir=None, visible=False):
+           game_dir=None, save=None, user_dir=None, visible=False, cuda_capture=False):
     preparing = profile == 'seed1914'
     tuned = profile not in ('base', 'seed1914')
+    if cuda_capture and not tuned:
+        raise ValueError('CUDA capture requires the tuned profile')
     if save is not None and (navy_copy or late or war is not None or year is not None or preparing):
         raise ValueError('自选存档不能与固定基准场景混用')
     if user_dir is not None and save is None:
@@ -419,6 +421,8 @@ def replay(profile, navy_copy=False, *, vulkan=False, late=False, war=None, year
         fixture = LOCAL / 'warm'
     if 'mods_sha256' not in meta:
         meta['mods_sha256'] = mod_digest(content)
+    if cuda_capture:
+        meta['cuda_capture'] = True
     meta.update(files_verified=install, profile=profile, visible=visible,
                 settings_sha256=digest(folder / 'pdx_settings.json'))
     with exclusive_run():
@@ -522,7 +526,7 @@ def run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing):
         if meta['files_verified'] != verify_install(exe, tuned=tuned):
             raise RuntimeError('准备期间安装文件有变动')
         game = launch(exe, tuned=tuned, test_args=args, trace=folder / 'engine.csv',
-                      visible=meta['visible'])
+                      visible=meta['visible'], cuda_capture=meta.get('cuda_capture', False))
         meta.update(pid=game.pid, exit_code=None, error_log_sha256=[])
         print(folder, game.pid, flush=True)
         command = game.cmdline()
@@ -562,6 +566,8 @@ def run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing):
             raise RuntimeError('测试期间安装文件有变动')
         if tuned and not (folder / 'engine.csv').is_file():
             raise RuntimeError('游戏没有生成原生调度记录')
+        if meta.get('cuda_capture') and not (folder / 'engine.csv.market').is_file():
+            raise RuntimeError('未生成市场样本，请核对 -TaskTiming 构建及输出路径')
         # Only seal a successful run once all post-run checks have passed.
         record_exit(folder, meta, history, exit_code)
     except BaseException as error:
@@ -599,6 +605,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('profile', choices=['base', 'tuned'])
     parser.add_argument('--navy-copy', action='store_true')
+    parser.add_argument('--cuda-capture', action='store_true', help='仅诊断版单机，记录市场数值供 CUDA 离线核对')
     parser.add_argument('--game-dir', type=Path, help='游戏根目录、binaries 目录或 victoria3.exe')
     parser.add_argument('--visible', action='store_true', help='显示自动基准游戏窗口，两组须使用相同选项')
     parser.add_argument('--user-dir', type=Path, help='提供设置与 Mod 列表的只读来源，默认使用文档中的 Victoria 3')

@@ -38,7 +38,9 @@ def check_game(exe):
         raise RuntimeError('已有 V3 进程，未启动或修改任何游戏。')
 
 
-def launch(exe, *, tuned=True, test_args=(), trace=None, visible=False):
+def launch(exe, *, tuned=True, test_args=(), trace=None, visible=False, cuda_capture=False):
+    if cuda_capture and not (tuned and test_args and trace):
+        raise ValueError('CUDA capture requires a traced, tuned benchmark')
     check_game(exe)
     cmd = [str(exe), *test_args]
     env = os.environ.copy()
@@ -62,6 +64,8 @@ def launch(exe, *, tuned=True, test_args=(), trace=None, visible=False):
         env['TMP'] = env['TEMP'] = str(LOCAL)
         if tuned and trace:
             env['V3PERF_TEST_TRACE'] = str(trace)
+            if cuda_capture:
+                env['V3PERF_CUDA_CAPTURE'] = '1'
         if not visible:
             info.dwFlags = subprocess.STARTF_USESHOWWINDOW
             info.wShowWindow = 0

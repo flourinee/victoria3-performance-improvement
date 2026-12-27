@@ -6,6 +6,9 @@
 #include <cstdint>
 #include <cstring>
 #include "market_delta_fast.hpp"
+#ifdef V3_PROFILE
+#include "../cuda/market_capture.hpp"
+#endif
 #include "../ai/mp_unlock.hpp"
 #include "../scheduling/features.hpp"
 
@@ -91,6 +94,8 @@ NeedDeltaOut* WINAPI on_10434d0(NeedDeltaOut* out,
     std::uint8_t mp_flag = __atomic_load_n(image + kRvaMpFlag, __ATOMIC_RELAXED);
     auto eval = &eval_10434d0_fast<false>;
 #ifdef V3_PROFILE
+    auto* capture = !mp_flag ? cuda_market::recording.load(std::memory_order_acquire) : nullptr;
+    const auto generation = capture ? session_reset::generation() : 0;
     const bool sparse = !mp_flag && feature::combined_schedule();
     if (sparse) eval = &eval_10434d0_fast<true>;
     else if (mp_flag) tl_scratch.history.count = 0;
@@ -106,6 +111,9 @@ NeedDeltaOut* WINAPI on_10434d0(NeedDeltaOut* out,
         if (eval(out, good, need, delta, orig, state_s, mgr, global_div, &tl_scratch)) {
             record_hit(g_fast_10434d0, tl_pending_10434d0);
 #ifdef V3_PROFILE
+            if (capture)
+                cuda_market::record(capture, generation, image + kRvaMpFlag, *out, good,
+                                    need, delta, orig, state_s, mgr, global_div);
             if (sparse && !tl_pending_10434d0) {
                 for (unsigned i = 0; i < 4; ++i) {
                     if (tl_scratch.sparse[i])
@@ -165,6 +173,9 @@ bool prepare(unsigned char* base, bool enabled) {
     if (!enabled) return true;
     if (!base) return false;
     image = base;
+#ifdef V3_PROFILE
+    cuda_market::begin_capture();
+#endif
 
     if (!matches(base, kRvaFn10434d0,
                  "\x48\x89\x5c\x24\x20\x4c\x89\x44\x24\x18\x48\x89\x54\x24\x10\x55\x56\x57\x41\x54\x41\x55\x41\x56") ||

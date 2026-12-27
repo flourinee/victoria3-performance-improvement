@@ -4,6 +4,13 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <bit>
+
+#ifdef __CUDACC__
+#define V3_MARKET_HD __host__ __device__
+#else
+#define V3_MARKET_HD
+#endif
 #ifdef V3_PROFILE
 #include "../scheduling/session_reset.hpp"
 #endif
@@ -54,7 +61,7 @@ inline bool gate_c89450(std::uint8_t mp_flag, std::uintptr_t ret_rva,
 
 // Exact bit-for-bit replica of Paradox CFixedPoint multiply-by-100k-scaled
 // verified at 0x104341b..0x10434a1, 0x1043743..0x1043b55, and 0xc8994b..0xc899e4.
-inline std::int64_t fixed_mul_100k(std::int64_t a, std::int64_t b) noexcept {
+V3_MARKET_HD inline std::int64_t fixed_mul_100k(std::int64_t a, std::int64_t b) noexcept {
     const std::uint64_t ua = static_cast<std::uint64_t>(a);
     const std::uint64_t ub = static_cast<std::uint64_t>(b);
     if (ua + kMulSafeBias <= kMulSafeSpan && ub + kMulSafeBias <= kMulSafeSpan) {
@@ -72,7 +79,7 @@ inline std::int64_t fixed_mul_100k(std::int64_t a, std::int64_t b) noexcept {
         static_cast<std::uint64_t>(rem_prod / kFixedScale) + uq * ulo);
 }
 
-inline std::int64_t price_product(std::int64_t diff, std::int16_t base_price) noexcept {
+V3_MARKET_HD inline std::int64_t price_product(std::int64_t diff, std::int16_t base_price) noexcept {
 #ifdef V3_PROFILE
     // 0x1043404..0x10434a1 scales an integer price by 100000. In the split path
     // either its remainder is zero or the remainder product is <= 99999*32767*100000.
@@ -87,7 +94,7 @@ inline std::int64_t price_product(std::int64_t diff, std::int16_t base_price) no
 
 // Exact bit-for-bit replica of Paradox CFixedPoint divide-by-100k-scaled
 // verified at 0x104333a..0x1043401, 0x1043852..0x1043926, and 0x10439eb..0x1043ab7.
-inline std::int64_t fixed_div_100k(std::int64_t num, std::int64_t den) noexcept {
+V3_MARKET_HD inline std::int64_t fixed_div_100k(std::int64_t num, std::int64_t den) noexcept {
     if (den == 0) {
         return kDivByZeroSentinel;
     }
@@ -97,7 +104,7 @@ inline std::int64_t fixed_div_100k(std::int64_t num, std::int64_t den) noexcept 
     }
     // Mirrors: mov rcx, den; neg rcx; cmovs rcx, den; cmp rcx, 0x2540be400; jl branch3.
     // For den == INT64_MIN, -den wraps to INT64_MIN (SF=1), so cmovs keeps INT64_MIN (< kDivLargeDen).
-    const std::int64_t abs_den = (den == std::numeric_limits<std::int64_t>::min())
+    const std::int64_t abs_den = (den == INT64_MIN)
         ? den
         : (den < 0 ? -den : den);
     if (abs_den >= kDivLargeDen) {
@@ -120,7 +127,7 @@ inline std::int64_t fixed_div_100k(std::int64_t num, std::int64_t den) noexcept 
         term_hi);
 }
 
-inline std::int64_t clamp_exact(std::int64_t v, std::int64_t lo, std::int64_t hi) noexcept {
+V3_MARKET_HD inline std::int64_t clamp_exact(std::int64_t v, std::int64_t lo, std::int64_t hi) noexcept {
     // Matches 0x10439c7..0x10439d4 and 0x1043b5c..0x1043b6b:
     // if (v < lo) return lo; else if (v > hi) return hi; else return v;
     if (v < lo) return lo;
@@ -128,12 +135,14 @@ inline std::int64_t clamp_exact(std::int64_t v, std::int64_t lo, std::int64_t hi
     return v;
 }
 
+#undef V3_MARKET_HD
+
 inline int highest_bit_128(std::uint64_t b0, std::uint64_t b1) noexcept {
     if (b1 != 0ULL) {
-        return 64 + (63 - __builtin_clzll(b1));
+        return 64 + (63 - std::countl_zero(b1));
     }
     if (b0 != 0ULL) {
-        return 63 - __builtin_clzll(b0);
+        return 63 - std::countl_zero(b0);
     }
     return -1;
 }

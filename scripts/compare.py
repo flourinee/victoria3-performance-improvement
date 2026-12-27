@@ -18,6 +18,8 @@ def valid_hash(value):
 
 
 def conditions(meta):
+    if meta.get('cuda_capture'):
+        raise ValueError('Market capture is diagnostic only, not a performance run')
     args = meta['command'][1:]
     if sum(arg.startswith('-userdir=') for arg in args) != 1 or '-nographics' in args:
         raise ValueError('Expected an isolated, rendered game')

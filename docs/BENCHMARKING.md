@@ -26,6 +26,39 @@ python -B scripts/compare.py ".local/<base_run>" ".local/<tuned_run>"
 
 离线验证可运行 `python -B -m unittest tests.test_benchmark_save tests.test_benchmark_install tests.test_benchmark_custom tests.test_compare_custom`。这些测试使用合成数据，不启动游戏。
 
+## CUDA 市场计算实验
+
+本分支用独立进程复算单机市场需求。当前 [on_10434d0](../native/economy/market_delta_fast.cpp) 要在调用返回前写好六个结果，调用者可能立即使用。采样只复制已完成的数值。游戏继续使用 CPU 结果，正式版没有 GPU 依赖。请勿把回放吞吐量换算成游戏天数或帧率。参见[实测数据](RESULTS.md#cuda-市场批量回放)。
+
+### 构建与自检
+
+使用 Windows x64、支持 C++20 的 CUDA Toolkit、MSVC x64 和 NVIDIA 驱动。实测使用 CUDA 13.3 与 Visual Studio 2022。默认编译目标为 `sm_75`，可在调用前设置 `V3_CUDA_ARCH`。普通 `build.ps1` 不需要上述 CUDA 依赖。
+
+~~~powershell
+.\scripts\build_cuda.cmd
+python -B scripts/test_cuda.py --device 0
+~~~
+
+自检覆盖 1 至 16 个替代品、零除数、重复目标、整数回绕、负价格、模拟改价和容量保护。集成测试还检查文件截断、损坏样本及篡改的期望值。失败返回非零退出码。CPU 批量算法另外在 [market_delta_fast_test.cpp](../native/economy/market_delta_fast_test.cpp) 与原有独立参考算法比较。
+
+### 用自己的存档采样
+
+按[贡献指南](CONTRIBUTING.md)构建 `./build.ps1 -TaskTiming`，核对启动测试并部署该诊断版。选择与存档匹配的播放集。不要覆盖第三方 version.dll。构建正式版会覆盖 dist，必须在此之前用匹配的 dist 卸载诊断版。对照测试禁止开启采样。
+
+~~~powershell
+python -B scripts/benchmark.py tuned --cuda-capture --game-dir "<Victoria 3>" --save "<input.v3>"
+.\.local\market_replay.exe ".local\<tuned_run>\engine.csv.market" 0 8
+~~~
+
+第二条命令的参数依次为本次运行目录内的样本文件、CUDA 设备序号和 CPU 线程数。也可执行 `python -B scripts/test_cuda.py --capture "<engine.csv.market>"`。首次安装时先阅读本页自选存档说明。若缺少有效单机样本、文件格式不符、GPU 不可用或任何一项不一致，回放器会报告错误。
+
+- 只有显式添加采样选项的 tuned 子进程会收到 `V3PERF_CUDA_CAPTURE=1`。诊断 DLL 复用原有市场入口，不增加第二个钩子。角色为单机、会话代稳定且 CPU 原路径已成功时才可复制数值。宽度超出范围或快照校验不通过时跳过。原版、普通测量和多人游戏不走采样分支。
+- [样本结构](../native/cuda/market_sample.hpp) 只包括数值、目标标志和 CPU 输出。固定文件大小为 62,914,584 字节，最多 65,536 条记录，按写入线程领取的序号保存。没有对象地址、游戏内 ID 或路径。文件包含游戏经济数据，只保留在本机。采样自加载时开始，可能早于正式计时窗。先正常退出游戏，再运行回放。采样记录不能证明所有请求能在同一帧并行处理。
+- [DeviceBatch](../native/cuda/market_gpu.cuh) 管理独立的 CUDA 流和复用缓冲区。每个请求由一个设备线程计算，定点数运算复用 [market_delta_fast.hpp](../native/economy/market_delta_fast.hpp)。调用上传后必须保持数据存活至同步完成，禁止同时从多个线程改动同一批次。GPU 对照失败时不发布结果。
+- [回放器](../native/cuda/market_replay.cu) 分开统计 CPU、设备启动和同步、输入已驻留显存的计算及回传、完整往返。使用页锁定内存，单次比较不包含读盘、启动 CUDA 上下文、首次申请缓冲区、游戏对象提取和游戏状态提交。CPU 小于 128 项时用单线程。
+- `unique` 对有效输入字节建立精确索引，哈希冲突仍逐字节比较，输出按原位展开。建表耗时单列。仅同一批次复用。
+- `scenario` 保持每条请求的其余输入不变，仅在首个替代品原订单变化量和该值加 1.00000 两种情景之间切换。每条上行 8 字节，下行 48 字节，包含同步。计算前已准备好初始状态。真实游戏尚未证实能复用同样的批次和输入。
+
 ## 场景与输入
 
 首页展示的是 **v0.4.1 在 DX11 下的五组 120 天实测**。[开发测试存档](save/README.md)通过 Git LFS 按需下载。仓库不提供游戏、Mod 副本或原始运行目录。只克隆仓库可以跑离线单测，无法直接重跑全部历史场景。

@@ -14,6 +14,8 @@
 
 </div>
 
+> **CUDA experiment**　This branch captures single-player market requests for offline GPU replay. Gameplay uses the CPU. The historical results below belong to the upstream patch. See [build instructions](docs/BENCHMARKING.md#cuda-市场计算实验) and [replay results](docs/RESULTS.md#cuda-市场批量回放) in Chinese.
+
 V3 Performance uses MinHook to optimize thread scheduling, rendering at Speed 5 and simulation work at runtime. It targets late-game slowdowns, especially weekly construction updates in large modded campaigns.
 
 In five saves, Speed 5 ran **40%–180% faster** and used **21%–46% fewer CPU cycles**. In *Cold War Project*, the slowest weekly update took **15.91 seconds**, down from **109.96 seconds**.

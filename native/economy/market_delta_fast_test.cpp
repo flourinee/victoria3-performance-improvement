@@ -1,4 +1,5 @@
 #include "market_delta_fast.hpp"
+#include "../cuda/market_batch.hpp"
 
 #include <array>
 #include <atomic>
@@ -522,6 +523,16 @@ void test_10434d0_exact_and_edges() {
         assert(eval_10434d0_fast(&got, target, need.raw, delta.raw, orig.raw,
                                  state_s.raw, tmgr.raw, gdiv, &scratch));
         NeedDeltaOut exp = oracle_10434d0(target, need, delta, orig, state_s, gcount, gdiv);
+        v3::cuda_market::Request sample{};
+        const bool packed = v3::cuda_market::snapshot(sample, target, need.raw, delta.raw, orig.raw,
+                                                      state_s.raw, tmgr.raw, gdiv);
+        assert(packed == (n >= 1 && unsigned(n) <= v3::cuda_market::max_rows));
+        if (packed) {
+            assert(v3::cuda_market::valid(sample));
+            assert_out_eq(v3::cuda_market::evaluate(sample), exp);
+            sample.rows[0].target = 2;
+            assert(!v3::cuda_market::valid(sample));
+        }
         assert_out_eq(got, exp);
 #ifdef V3_PROFILE
         assert(eval_10434d0_fast<true>(&got, target, need.raw, delta.raw, orig.raw,

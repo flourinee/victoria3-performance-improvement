@@ -40,6 +40,25 @@ class LauncherTest(unittest.TestCase):
         self.assertEqual(start.call_args.args[0], [str(v3.EXE)])
         self.assertEqual(start.call_args.kwargs['env'], before)
 
+    @patch('v3.psutil.Popen')
+    @patch('v3.check_game')
+    def test_cuda_capture_requires_explicit_tuned_trace(self, _, start):
+        with patch.dict(v3.os.environ, {'V3PERF_CUDA_CAPTURE': '1'}):
+            args = dict(test_args=['-handsoff'], trace=Path('engine.csv'))
+            v3.launch(v3.EXE, **args)
+            self.assertNotIn('V3PERF_CUDA_CAPTURE', start.call_args.kwargs['env'])
+            v3.launch(v3.EXE, **args, cuda_capture=True)
+            self.assertEqual(start.call_args.kwargs['env']['V3PERF_CUDA_CAPTURE'], '1')
+            with self.assertRaises(ValueError):
+                v3.launch(v3.EXE, **args, tuned=False, cuda_capture=True)
+            with self.assertRaises(ValueError):
+                v3.launch(v3.EXE, cuda_capture=True)
+            with self.assertRaises(ValueError):
+                benchmark.replay('base', cuda_capture=True)
+            with self.assertRaisesRegex(ValueError, 'diagnostic'):
+                compare.conditions({'cuda_capture': True})
+        self.assertEqual(start.call_count, 2)
+
 
 class ErrorHistoryTest(unittest.TestCase):
     def setUp(self):
