@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <cuda.h>
 #include "live_basis.hpp"
+#include "pop_jobs.hpp"
 #include "live_ptx.inc"
 
 namespace v3::cuda_market::live {
@@ -12,7 +13,7 @@ struct Driver {
     CUdevice device{};
     CUcontext ctx{};
     CUmodule module{};
-    CUfunction function{}, compact{};
+    CUfunction function{}, compact{}, population{};
     PacketHeader* packed{};
     Totals* totals{};
     size_t upload{}, download{};
@@ -54,6 +55,7 @@ struct Driver {
             ok(p_cuModuleLoadData(&module,market_ptx)) &&
             ok(p_cuModuleGetFunction(&function,module,"prepare_market")) &&
             ok(p_cuModuleGetFunction(&compact,module,"prepare_orders")) &&
+            ok(p_cuModuleGetFunction(&population,module,"population_values")) &&
             ok(p_cuStreamCreate(&stream,CU_STREAM_NON_BLOCKING)) &&
             ok(p_cuMemAlloc(&keys,capacity*sizeof(Key))) &&
             ok(p_cuMemAlloc(&outputs,capacity*sizeof(Basis))) &&
@@ -99,6 +101,16 @@ struct Driver {
             }
         }
         return true;
+    }
+    bool run_population(unsigned n) noexcept {
+        using namespace v3::pop_jobs;
+        if (!stream || !n || n>capacity) return false;
+        static_assert(sizeof(Input)<=sizeof(Key) && sizeof(Output)<=sizeof(Basis));
+        void* args[]={&keys,&outputs,&n};
+        return ok(p_cuMemcpyHtoDAsync(keys,host,n*sizeof(Input),stream)) &&
+               ok(p_cuLaunchKernel(population,(n+63)/64,1,1,64,1,1,0,stream,args,nullptr)) &&
+               ok(p_cuMemcpyDtoHAsync(results,outputs,n*sizeof(Output),stream)) &&
+               ok(p_cuStreamSynchronize(stream));
     }
     ~Driver() {
         if(stream) p_cuStreamSynchronize(stream);

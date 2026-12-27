@@ -61,13 +61,42 @@ class LiveEvidence(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'Shadow'):
             compare.conditions(dict(live_market='full-verify'))
 
+    def test_jobs(self):
+        self.meta.update(live_market='full-gpu', pop_jobs=7)
+        self.write()
+        with self.assertRaisesRegex(ValueError,'mask'):
+            live_stats.inspect(self.root, self.meta)
+        raw = self.artifact.read_text().splitlines()
+        def sample(i):
+            return (f' qual={i},{i},{i},{i},0,{i},{i},{i}'
+                    f' mig={i},{i},{i},0,0,0,{i},{i} pol=0,0,0,0,0,0,0,0')
+        lines = [line + sample(i) for i,line in enumerate(raw)]
+        self.artifact.write_text('\n'.join(lines))
+        jobs = live_stats.inspect(self.root, self.meta)['population']
+        self.assertEqual(jobs['qual']['applied'], 6)
+        self.assertEqual(jobs['mig']['applied'], 0)
+        self.assertEqual(jobs['pol']['calls'], 0)
+        for bad in [sample(0), sample(6).replace('mig=', 'mig=1,'),
+                    sample(6).replace('qual=6,6,6,6,0', 'qual=6,6,6,6,1')]:
+            self.artifact.write_text('\n'.join(lines[:-1] + [raw[-1] + bad]))
+            with self.assertRaises(ValueError):
+                live_stats.inspect(self.root, self.meta)
+
     @patch('v3.psutil.Popen')
     @patch('v3.check_game')
     def test_launcher(self, _, start):
         args = dict(test_args=['-handsoff'],trace=self.root/'engine.csv')
-        with patch.dict(v3.os.environ, {'V3PERF_LIVE_MARKET':'gpu','V3PERF_LIVE_DEVICE':'0'}):
+        with patch.dict(v3.os.environ, {'V3PERF_LIVE_MARKET':'gpu','V3PERF_LIVE_DEVICE':'0',
+                                        'V3PERF_POP_JOBS':'7'}):
             v3.launch(v3.EXE,**args)
             self.assertNotIn('V3PERF_LIVE_MARKET',start.call_args.kwargs['env'])
+            self.assertNotIn('V3PERF_POP_JOBS',start.call_args.kwargs['env'])
+            for mask in range(1,8):
+                v3.launch(v3.EXE,**args,live_market='full-gpu',pop_jobs=mask)
+                self.assertEqual(start.call_args.kwargs['env']['V3PERF_POP_JOBS'],str(mask))
+            for mode,mask in [('full-cpu',7),('gpu',1),('full-gpu',8),(None,2),('full-gpu',True)]:
+                with self.assertRaises(ValueError):
+                    v3.launch(v3.EXE,**args,live_market=mode,pop_jobs=mask)
             for mode in live_stats.MODES:
                 v3.launch(v3.EXE,**args,live_market=mode,market_device=1)
                 env=start.call_args.kwargs['env']

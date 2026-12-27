@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#ifdef V3_LIVE_MARKET
+#include "../cuda/pop_jobs.hpp"
+#endif
 
 namespace v3::pop_fast {
 
@@ -41,6 +44,48 @@ inline bool predict(Result& out, View a, View b, View types,
     const Q send = moved * scale;
     const Q left = (source - moved) * scale;
     const Q right = (target + moved) * scale;
+#ifdef V3_LIVE_MARKET
+    // Retain host authority over occupation identity, validation, caps and writes.
+    // Coalesce only nontrivial proportional transfers into pointer-free vectors.
+    if (rate>0 && rate<scale && pop_jobs::enabled(pop_jobs::qualification)) {
+        pop_jobs::Input in{pop_jobs::qualification,0,{rate}};
+        int indices[pop_jobs::lanes]{};
+        unsigned n=0;
+        auto flush = [&]() noexcept {
+            pop_jobs::Ticket t{};
+            pop_jobs::Output values{};
+            if(pop_jobs::lookup(in,t))values=t.value;
+            else {
+                for(unsigned k=0;k<n;k++)values.v[k]=in.v[1+k]*rate/scale;
+                if(t.checking)pop_jobs::verify(t,in.kind,values);
+            }
+            for(unsigned k=0;k<n;k++) {
+                const int j=indices[k];
+                out.left[j]=std::clamp<Q>(in.v[1+k]-values.v[k],0,left);
+                out.right[j]=std::clamp<Q>(out.right[j]+values.v[k],0,right);
+                in.v[1+k]=0;
+            }
+            n=0;
+        };
+        for(int j=0;j<a.count;++j) {
+            const auto type=get<const void*>(types.data,j*8);
+            const Q x=get<Q>(a.data,j*8), y=get<Q>(b.data,j*8);
+            if(!type || x<0 || x>maximum*scale || y<0 || y>maximum*scale)return false;
+            if(x && type!=to && type!=from) {
+                indices[n]=j;
+                in.v[1+n++]=x;
+                out.right[j]=y;
+                if(n==pop_jobs::lanes)flush();
+            } else {
+                const Q d=type==to?std::min(send,x):type==from?std::max<Q>(0,x-left):0;
+                out.left[j]=std::clamp<Q>(x-d,0,left);
+                out.right[j]=std::clamp<Q>(y+d,0,right);
+            }
+        }
+        if(n)flush();
+        return true;
+    }
+#endif
     for (int i = 0; i < a.count; ++i) {
         const auto type = get<const void*>(types.data, i * 8);
         const Q x = get<Q>(a.data, i * 8);

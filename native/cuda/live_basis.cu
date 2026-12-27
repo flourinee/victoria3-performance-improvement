@@ -19,3 +19,13 @@ extern "C" __global__ void prepare_orders(const PacketHeader* header, Totals* su
     sums[i]={b.sum,b.total,b.next_sum,b.next_total};
     for(unsigned j=0;j<h.count;j++) pairs[h.first+j]={b.rows[j].clamped,b.rows[j].next};
 }
+
+
+// Population jobs use the same device buffers and stream as the market.
+// The caller batches a single kind per launch.
+#include "pop_jobs.hpp"
+extern "C" __global__ void population_values(const v3::pop_jobs::Input* in,
+                                             v3::pop_jobs::Output* out,unsigned count) {
+    const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i<count) out[i]=v3::pop_jobs::compute(in[i]);
+}

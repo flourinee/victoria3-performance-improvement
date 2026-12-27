@@ -3,6 +3,7 @@
 #include "../cuda/live_basis.hpp"
 #ifdef V3_LIVE_WORKER_TEST
 #include "../cuda/live_market.hpp"
+#include "../cuda/pop_jobs.hpp"
 #include "../scheduling/session_reset.hpp"
 #include <chrono>
 #include <cstdlib>
@@ -1100,10 +1101,41 @@ void test_live_worker() {
         assert(false && "No live results");
     };
     warm();
+    namespace jobs=v3::pop_jobs;
+    const bool population=std::getenv("V3PERF_POP_JOBS")!=nullptr;
+    auto exercise_population=[&]{
+        for(unsigned k=0;k<jobs::kinds;k++){
+            const auto kind=jobs::Kind(k);
+            assert(jobs::enabled(kind)==population);
+            if(!population)continue;
+            jobs::Input in{kind,1,{80000,125000,300,2,5,20000,123000,90000}};
+            const auto expected=jobs::compute(in);
+            jobs::Ticket cold{};
+            assert(!jobs::lookup(in,cold) && !cold.checking);
+            bool got=false;
+            for(int i=0;i<1000 && !got;i++){
+                std::this_thread::sleep_for(1ms);
+                jobs::Ticket ticket{};
+                bool applied=jobs::lookup(in,ticket);
+                got=applied || ticket.checking;
+                if(!got)continue;
+                assert(applied!=shadow && ticket.checking==shadow);
+                assert(!std::memcmp(&ticket.value,&expected,sizeof(expected)));
+                if(shadow)jobs::verify(ticket,kind,expected);
+            }
+            assert(got);
+            __atomic_store_n(&role,1,__ATOMIC_RELEASE);
+            jobs::Ticket blocked{};
+            assert(!jobs::lookup(in,blocked) && !blocked.checking);
+            __atomic_store_n(&role,0,__ATOMIC_RELEASE);
+        }
+    };
+    exercise_population();
     __atomic_store_n(&role,1,__ATOMIC_RELEASE); assert(!query(1));
     __atomic_store_n(&role,2,__ATOMIC_RELEASE); assert(!query(2));
     __atomic_store_n(&role,0,__ATOMIC_RELEASE);
     ++v3::session_reset::g_session_gen;
+    exercise_population();
     warm();
     store_pod<std::int64_t>(need.entries[0].raw+0x10,60000);
     warm();  // identical hash, different clamp

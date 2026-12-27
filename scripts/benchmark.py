@@ -402,7 +402,9 @@ def prepare_custom(save, user_dir, folder):
 
 def replay(profile, navy_copy=False, *, vulkan=False, late=False, war=None, year=None,
            game_dir=None, save=None, user_dir=None, visible=False, cuda_capture=False,
-           live_market=None, market_device=0, vram_stats=False, min_free_vram_mib=6144):
+           live_market=None, market_device=0, vram_stats=False, min_free_vram_mib=6144,
+           pop_jobs=0):
+    live_stats.validate_jobs(live_market, pop_jobs)
     preparing = profile == 'seed1914'
     tuned = profile not in ('base', 'seed1914')
     if (live_market or vram_stats) and save is None:
@@ -437,7 +439,7 @@ def replay(profile, navy_copy=False, *, vulkan=False, late=False, war=None, year
     if cuda_capture:
         meta['cuda_capture'] = True
     if live_market:
-        meta.update(live_market=live_market, market_device=market_device)
+        meta.update(live_market=live_market, market_device=market_device, pop_jobs=pop_jobs)
     if live_market or vram_stats:
         meta.update(vram_stats=True, min_free_vram_mib=min_free_vram_mib)
     meta.update(files_verified=install, profile=profile, visible=visible,
@@ -547,7 +549,8 @@ def run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing):
             meta['adapters'] = vram.adapters()
         game = launch(exe, tuned=tuned, test_args=args, trace=folder / 'engine.csv',
                       visible=meta['visible'], cuda_capture=meta.get('cuda_capture', False),
-                      live_market=meta.get('live_market'), market_device=meta.get('market_device', 0))
+                      live_market=meta.get('live_market'), market_device=meta.get('market_device', 0),
+                      pop_jobs=meta.get('pop_jobs', 0))
         meta.update(pid=game.pid, exit_code=None, error_log_sha256=[])
         print(folder, game.pid, flush=True)
         command = game.cmdline()
@@ -636,6 +639,8 @@ if __name__ == '__main__':
     parser.add_argument('--navy-copy', action='store_true')
     parser.add_argument('--live-market', choices=live_stats.MODES, help='单机市场实验，需 -LiveMarket 构建')
     parser.add_argument('--market-device', type=int, choices=range(10), default=0)
+    parser.add_argument('--pop-jobs', type=int, choices=range(8), default=0,
+                        help='仅 full-gpu/full-verify，按位相加。1 职业资格，2 迁移份额，4 政治运动支持度')
     parser.add_argument('--vram-stats', action='store_true', help='记录本进程各适配器的独立与共享显存')
     parser.add_argument('--min-free-vram-mib', type=int, default=6144,
                         help='显存或市场实验启动前每张 NVIDIA 卡所需的最少空闲 MiB，默认 6144')

@@ -22,6 +22,8 @@ def collect(folder):
     live = live_stats.inspect(folder, meta)
     shadow = str(meta.get('live_market')).endswith('verify')
     label = meta.get('live_market') or ('tuned' if meta['allocator'] else 'base')
+    population = {f'{key}_{field}': live.get('population', {}).get(key, {}).get(field, '')
+                  for key in live_stats.JOBS for field in live_stats.JOB_COUNTERS}
     data = vram.summary(folder,start,end,meta['adapters'])
     if not all(row['complete'] for row in data):
         raise ValueError('Incomplete memory counter coverage')
@@ -43,7 +45,8 @@ def collect(folder):
                    cold_cpu=live.get('cold',''), h2d_bytes=live.get('h2d',''),
                    d2h_bytes=live.get('d2h',''), bytes_source=live.get('transfer_source',''),
                    mean_batch=round(live['mean_batch'],2) if live.get('mean_batch') else '',
-                   state=stats['simulation_sha256'], errors=sum(errors.values()))
+                   state=stats['simulation_sha256'], errors=sum(errors.values()),
+                   pop_jobs=live.get('pop_jobs', 0), **population)
 
 
 if __name__ == '__main__':

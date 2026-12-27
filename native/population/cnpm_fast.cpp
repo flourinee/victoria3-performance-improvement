@@ -10,6 +10,9 @@
 #include <cstring>
 #include <vector>
 #include "cnpm_fast.hpp"
+#ifdef V3_LIVE_MARKET
+#include "../cuda/pop_jobs.hpp"
+#endif
 #ifdef V3_PROFILE
 #include "../ai/mp_unlock.hpp"
 #include "../scheduling/session_reset.hpp"
@@ -177,6 +180,27 @@ inline void eval_pop_hoisted(Accum6& acc, void* pop_v, const HoistedEvalCtx& hc)
         }
     }
 
+#ifdef V3_LIVE_MARKET
+    // All script callbacks already ran on the owning thread. Preserve the
+    // native population order and use the original accumulator for misses.
+    if(sup_self>0 && pop_jobs::enabled(pop_jobs::support)){
+        pop_jobs::Ticket ticket{};
+        if(pop_jobs::lookup({pop_jobs::support,unsigned(can_pol),
+                   {pop_sz,wealth,pol_str,sup_self,sup_other,hc.support_cap_mul}},ticket)){
+            const auto* v=ticket.value.v;
+            acc.add(Accum6{v[0],v[1],v[2],v[3],v[4],v[5]});
+            return;
+        }
+        if(ticket.checking){
+            Accum6 ref{};
+            accumulate_pop_exact(ref,can_pol,pop_sz,wealth,pol_str,sup_self,sup_other,hc.support_cap_mul);
+            pop_jobs::verify(ticket,pop_jobs::support,{{ref.d_pop,ref.d_wealth,ref.d_pol,
+                                                        ref.n_pop,ref.n_wealth,ref.n_pol}});
+            acc.add(ref);
+            return;
+        }
+    }
+#endif
     accumulate_pop_exact(acc, can_pol, pop_sz, wealth, pol_str, sup_self, sup_other,
                          hc.support_cap_mul);
 }

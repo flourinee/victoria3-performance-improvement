@@ -133,6 +133,147 @@ bool batch(Driver& driver,Work* work,unsigned n) noexcept {
     }
     return true;
 }
+
+// Separate directories prevent a burst of population work evicting prices.
+// The worker alternates at most one population batch per market batch.
+namespace pj = v3::pop_jobs;
+constexpr unsigned pop_slots=4096;
+struct alignas(64) NumericSlot {
+    SRWLOCK lock{};
+    Status status{};
+    U generation{};
+    pj::Input key{};
+    pj::Output value{};
+};
+struct NumericQueue {
+    NumericSlot cells[pop_slots]{};
+    std::atomic<U> bits[64]{}, changed{};
+    std::atomic<U> calls{}, submitted{}, hits{}, applied{}, verified{}, done{}, launches{}, micros{};
+};
+NumericQueue queues[pj::kinds]{};
+unsigned pop_mask{};
+unsigned rotation{};
+static_assert(pop_slots==64*64);
+bool pop_enabled(pj::Kind k) noexcept {
+    return active.load(std::memory_order_acquire) && k<pj::kinds && (pop_mask & (1u<<k));
+}
+bool pop_lookup(const pj::Input& in,pj::Ticket& t) noexcept {
+    if(!pop_enabled(in.kind))return false;
+    const U g=session_reset::generation();
+    if(!current(g))return false;
+    auto& q=queues[in.kind];
+    q.calls.fetch_add(1,std::memory_order_relaxed);
+    const unsigned index=unsigned(in.hash())&(pop_slots-1);
+    auto& s=q.cells[index];
+    if(!TryAcquireSRWLockExclusive(&s.lock))return false;
+    if(s.generation==g && s.status==Status::ready && s.key.equal(in)){
+        t.value=s.value;
+        ReleaseSRWLockExclusive(&s.lock);
+        if(!current(g))return false;
+        q.hits.fetch_add(1,std::memory_order_relaxed);
+        if(mode==Mode::verify){
+            t.epoch=g;
+            t.checking=true;
+            return false;
+        }
+        q.applied.fetch_add(1,std::memory_order_relaxed);
+        return true;
+    }
+    if(s.generation==g && s.status==Status::pending){
+        ReleaseSRWLockExclusive(&s.lock);
+        return false;
+    }
+    s.generation=g;
+    s.key=in;
+    s.status=Status::pending;
+    ReleaseSRWLockExclusive(&s.lock);
+    q.submitted.fetch_add(1,std::memory_order_relaxed);
+    const unsigned word=index/64;
+    q.bits[word].fetch_or(U(1)<<(index%64),std::memory_order_release);
+    if(!q.changed.fetch_or(U(1)<<word,std::memory_order_release))SetEvent(wake);
+    return false;
+}
+void pop_verify(const pj::Ticket& t,pj::Kind k,const pj::Output& reference) noexcept {
+    if(!t.checking || !current(t.epoch))return;
+    if(std::memcmp(&reference,&t.value,sizeof(reference))) {
+        mismatch.fetch_add(1,std::memory_order_relaxed);
+        disable(-11);
+    } else queues[k].verified.fetch_add(1,std::memory_order_relaxed);
+}
+
+bool population_batch(Driver& driver) noexcept {
+    if(!pop_mask)return false;
+    NumericQueue* selected=nullptr;
+    U pages=0;
+    for(unsigned count=0;count<pj::kinds;count++){
+        auto& q=queues[rotation];
+        rotation=(rotation+1)%pj::kinds;
+        if(!q.changed.load(std::memory_order_acquire))continue;
+        pages=q.changed.exchange(0,std::memory_order_acq_rel);
+        if(pages){ selected=&q;break; }
+    }
+    if(!selected)return false;
+    NumericQueue& q=*selected;
+    unsigned n=0;
+    Work work[Driver::capacity];
+    auto* input=reinterpret_cast<unsigned char*>(driver.host);
+    auto* output=reinterpret_cast<unsigned char*>(driver.results);
+    while(pages && n<Driver::capacity){
+        const unsigned wi=std::countr_zero(pages);
+        pages&=pages-1;
+        U bits=q.bits[wi].exchange(0,std::memory_order_acq_rel);
+        while(bits && n<Driver::capacity){
+            const unsigned index=64*wi+std::countr_zero(bits);
+            bits&=bits-1;
+            auto& s=q.cells[index];
+            AcquireSRWLockExclusive(&s.lock);
+            if(s.status==Status::pending){
+                if(current(s.generation)){
+                    std::memcpy(input+n*sizeof(pj::Input),&s.key,sizeof(s.key));
+                    work[n++]={index,s.generation};
+                } else s.status=Status::empty;
+            }
+            ReleaseSRWLockExclusive(&s.lock);
+        }
+        if(bits){
+            q.bits[wi].fetch_or(bits,std::memory_order_release);
+            pages|=U(1)<<wi;
+        }
+    }
+    if(pages)q.changed.fetch_or(pages,std::memory_order_release);
+    if(!n)return true;
+    LARGE_INTEGER a{},b{};
+    QueryPerformanceCounter(&a);
+    if(!driver.run_population(n)){disable(driver.error);return true;}
+    QueryPerformanceCounter(&b);
+    q.launches.fetch_add(1,std::memory_order_relaxed);
+    q.micros.fetch_add(U(b.QuadPart-a.QuadPart)*1000000/U(frequency.QuadPart),std::memory_order_relaxed);
+    for(unsigned i=0;i<n;i++){
+        pj::Input in{};
+        pj::Output out{};
+        std::memcpy(&in,input+i*sizeof(in),sizeof(in));
+        std::memcpy(&out,output+i*sizeof(out),sizeof(out));
+        if(mode==Mode::verify || !i){
+            const auto ref=pj::compute(in);
+            if(std::memcmp(&out,&ref,sizeof(out))){
+                mismatch.fetch_add(1,std::memory_order_relaxed);
+                disable(-12);return true;
+            }
+        }
+        auto& s=q.cells[work[i].index];
+        AcquireSRWLockExclusive(&s.lock);
+        if(s.status==Status::pending && work[i].generation==s.generation && s.key.equal(in)){
+            if(current(s.generation)){
+                s.value=out;
+                s.status=Status::ready;
+                q.done.fetch_add(1,std::memory_order_relaxed);
+            } else s.status=Status::empty;
+        }
+        ReleaseSRWLockExclusive(&s.lock);
+    }
+    return true;
+}
+
 DWORD WINAPI worker(void*) {
     Driver driver;
     if(!driver.init(device)){disable(driver.error);return 0;}
@@ -141,9 +282,11 @@ DWORD WINAPI worker(void*) {
     active.store(true,std::memory_order_release);
     while(active.load(std::memory_order_acquire)){
         const unsigned n=collect(driver,work,cursor);
-        if(!n){
+        if(n && !batch(driver,work,n))break;
+        const bool pop=population_batch(driver);
+        if(!n && !pop){
             if(WaitForSingleObject(wake,INFINITE)!=WAIT_OBJECT_0) {disable(-3);break;}
-        }else if(!batch(driver,work,n))break;
+        }
     }
     return 0;
 }
@@ -207,6 +350,11 @@ void start(const unsigned char* role) noexcept {
     len=GetEnvironmentVariableW(L"V3PERF_LIVE_DEVICE",option,16);
     if(len!=1 || option[0]<L'0' || option[0]>L'9')return;
     device=option[0]-L'0';
+    len=GetEnvironmentVariableW(L"V3PERF_POP_JOBS",option,16);
+    if(len){
+        if(len!=1 || option[0]<L'1' || option[0]>L'7' || selected==Mode::cpu || !full)return;
+        pop_mask=unsigned(option[0]-L'0');
+    }
     constexpr wchar_t suffix[]=L".live";
     len=GetEnvironmentVariableW(L"V3PERF_TEST_TRACE",path,32768);
     if(!len || len>32768-sizeof(suffix)/sizeof(wchar_t))return;
@@ -284,7 +432,7 @@ void report() noexcept {
 #undef V3_COUNT
         waiting+=c.pending.load(std::memory_order_relaxed);
     }
-    char line[1024]{};
+    char line[2048]{};
     const int n=std::snprintf(line,sizeof(line),
         "pid=%lu ms=%llu mode=%s%s device=%d active=%u error=%d generation=%llu requests=%llu "
         "misses=%llu matches=%llu shadow=%llu applied=%llu busy=%llu waiting=%llu submitted=%llu "
@@ -297,7 +445,29 @@ void report() noexcept {
         collisions.load(),batches.load(),batch_items.load(),published.load(),largest.load(),
         transfer_us.load(),slowest_us.load(),checked.load(),mismatch.load(),rejected.load(),
         upload_bytes.load(),download_bytes.load(),local_answers.load());
+    if(n<=0 || size_t(n)>=sizeof(line))return;
+    size_t used=size_t(n)-1;
+    const char* names[]={"qual","mig","pol"};
+    for(unsigned i=0;i<pj::kinds;i++){
+        if(!(pop_mask & (1u<<i)))continue;
+        auto& q=queues[i];
+        int len=std::snprintf(line+used,sizeof(line)-used,
+            " %s=%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu",
+            names[i],q.calls.load(),q.submitted.load(),q.done.load(),q.hits.load(),
+            q.verified.load(),q.applied.load(),q.launches.load(),q.micros.load());
+        if(len<0 || size_t(len)>=sizeof(line)-used)return;
+        used+=size_t(len);
+    }
+    line[used++]='\n';
     DWORD written{};
-    if(n>0 && size_t(n)<sizeof(line)) WriteFile(trace,line,DWORD(n),&written,nullptr);
+    WriteFile(trace,line,DWORD(used),&written,nullptr);
 }
 } // namespace v3::cuda_market::live
+
+namespace v3::pop_jobs {
+bool enabled(Kind k) noexcept { return cuda_market::live::pop_enabled(k); }
+bool lookup(const Input& in,Ticket& t) noexcept { return cuda_market::live::pop_lookup(in,t); }
+void verify(const Ticket& t,Kind k,const Output& ref) noexcept {
+    cuda_market::live::pop_verify(t,k,ref);
+}
+} // namespace v3::pop_jobs

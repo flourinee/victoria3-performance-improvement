@@ -42,9 +42,10 @@ if ($LiveMarket) {
     if ($ptx -notmatch '\.entry prepare_market\(' -or $ptx.Contains(')v3ptx"')) { throw 'Unexpected market PTX' }
     ('static constexpr char market_ptx[]=R"v3ptx('+$ptx+')v3ptx";') |
         Set-Content .local/live_ptx.inc -Encoding ascii
-    Build-Target -I.local -isystem "$env:CUDA_PATH/include" -c native/cuda/live_market.cpp -o .local/live_market.o
+    Build-Target -I.local -isystem "$env:CUDA_PATH/include" -DV3_LIVE_MARKET -c native/cuda/live_market.cpp -o .local/live_market.o
+    Build-Target -I.local -isystem "$env:CUDA_PATH/include" -DV3_DRIVER_TEST native/cuda/pop_jobs_test.cpp -o .local/pop_jobs_driver_test.exe
     Build-Target -I.local -isystem "$env:CUDA_PATH/include" -DV3_DRIVER_TEST native/cuda/live_basis_test.cpp -o .local/live_driver_test.exe
-    Build-Target -DV3_LIVE_WORKER_TEST native/economy/market_delta_fast_test.cpp .local/live_market.o -o .local/live_worker_test.exe
+    Build-Target -DV3_LIVE_WORKER_TEST -DV3_LIVE_MARKET native/economy/market_delta_fast_test.cpp .local/live_market.o -o .local/live_worker_test.exe
     $liveFlags = @('-DV3_LIVE_MARKET', '.local/live_market.o')
 }
 # Optional queue experiments keep the existing bit 61 guards and player mask.
@@ -154,6 +155,9 @@ Build-Target native/population/migration_test.cpp -o .local/migration_test.exe
 Build-Target native/population/migration_commit_test.cpp @traceFlags -o .local/migration_commit_test.exe
 Build-Target native/economy/state_trades_fast_test.cpp @traceFlags -o .local/state_trades_fast_test.exe
 Build-Target native/economy/employment_candidates_test.cpp -o .local/employment_candidates_test.exe
+Build-Target native/cuda/pop_jobs_test.cpp -o .local/pop_jobs_test.exe
+& .local\pop_jobs_test.exe
+if ($LASTEXITCODE) { throw 'Population math failed' }
 Build-Target native/cuda/live_basis_test.cpp @traceFlags -o .local/live_basis_cpu_test.exe
 & .local\live_basis_cpu_test.exe
 if ($LASTEXITCODE -ne 0) { throw "Market basis test failed" }

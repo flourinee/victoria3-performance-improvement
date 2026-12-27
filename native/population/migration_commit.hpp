@@ -7,6 +7,9 @@
 #include <cstring>
 #include <limits>
 #include <vector>
+#ifdef V3_LIVE_MARKET
+#include "../cuda/pop_jobs.hpp"
+#endif
 #ifdef V3_PROFILE
 #include <iterator>
 #include "../scheduling/features.hpp"
@@ -884,9 +887,25 @@ inline bool compute_ef070_into_vec(const CommitEnv& env, MarketCache& mc,
         }
         const bool dst_discrim = cached_is_discriminated(env, mc, sd.dst, culture_id);
         const bool dst_homeland = cached_has_homeland(env, mc, culture, culture_id, sd.dst);
-        const std::int64_t share = compute_pair_share_math(
-            src_attr, dst_attr, src_discrim, dst_discrim, src_homeland, dst_homeland,
-            src_cult_pop, env.g);
+        std::int64_t share;
+#ifdef V3_LIVE_MARKET
+        pop_jobs::Ticket ticket{};
+        if (pop_jobs::enabled(pop_jobs::migration) &&
+            pop_jobs::lookup({pop_jobs::migration,
+                unsigned(src_discrim) | (unsigned(dst_discrim)<<1) |
+                (unsigned(src_homeland)<<2) | (unsigned(dst_homeland)<<3),
+                {src_attr,dst_attr,src_cult_pop,env.g.discrim_bonus,env.g.homeland_bonus,
+                 env.g.min_attr_diff,env.g.base_mig_mul,env.g.pop_mig_div}},ticket)) {
+            share=ticket.value.v[0];
+        } else
+#endif
+        {
+            share=compute_pair_share_math(src_attr,dst_attr,src_discrim,dst_discrim,
+                                          src_homeland,dst_homeland,src_cult_pop,env.g);
+#ifdef V3_LIVE_MARKET
+            if(ticket.checking)pop_jobs::verify(ticket,pop_jobs::migration,{{share}});
+#endif
+        }
         shares_out.push_back(DstShare{sd.dst, share});
         total_unscaled = wrap_add_i64(total_unscaled, share);
     }

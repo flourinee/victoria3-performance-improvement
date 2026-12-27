@@ -124,7 +124,7 @@ def series(folders, builds, order="abba", backend_pair=None):
             kind = prefix+('cpu' if kind == 'main' else 'gpu')
             if live.get('backend') != kind:
                 raise ValueError('Expected CPU and GPU on the same candidate build')
-        backend = (live.get('backend'), live.get('device'))
+        backend = (live.get('backend'), live.get('device'), live.get('pop_jobs', 0))
         if backends.setdefault(kind, backend) != backend:
             raise ValueError('Changing backend within series')
         # Reject accidental re-use even if an archive was copied to another directory.

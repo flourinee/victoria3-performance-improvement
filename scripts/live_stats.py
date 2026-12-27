@@ -2,9 +2,38 @@
 import datetime as dt
 
 MODES = ('cpu', 'gpu', 'verify', 'full-cpu', 'full-gpu', 'full-verify')
+JOBS = ('qual', 'mig', 'pol')
+JOB_COUNTERS = ('calls', 'submitted', 'published', 'hits', 'verified', 'applied', 'launches', 'us')
 COUNTERS = ('requests', 'misses', 'matches', 'shadow', 'applied', 'busy', 'waiting',
             'submitted', 'bypass', 'stale', 'zero', 'rows', 'changed', 'collisions',
             'batches', 'items', 'published', 'total_us', 'checked', 'mismatch', 'rejected')
+
+
+def validate_jobs(mode, mask):
+    if (type(mask) is not int or not 0 <= mask <= 7 or
+            (mask and mode not in ('full-verify', 'full-gpu'))):
+        raise ValueError('Invalid population jobs for this backend')
+
+
+def job_deltas(points, mode, mask):
+    selected = {key for bit, key in enumerate(JOBS) if mask & (1 << bit)}
+    if any(set(row).intersection(JOBS) != selected for row in points):
+        raise ValueError('Population jobs differ from declared mask')
+    jobs = {}
+    for key in JOBS:
+        if key not in selected:
+            continue
+        series = [tuple(map(int, p[key].split(','))) for p in points]
+        if (any(len(row) != len(JOB_COUNTERS) or min(row) < 0 for row in series) or
+                any(x > y for a, b in zip(series, series[1:]) for x, y in zip(a, b))):
+            raise ValueError('Invalid population counters')
+        forbidden = 'applied' if mode.endswith('verify') else 'verified'
+        if series[-1][JOB_COUNTERS.index(forbidden)]:
+            raise ValueError('Population shadow and consumption cannot overlap')
+        # Sampling is concurrent. A result can be submitted before the window
+        # and applied inside it. Keep zero-hit jobs visible as negative evidence.
+        jobs[key] = dict(zip(JOB_COUNTERS, (b-a for a,b in zip(series[0], series[-1]))))
+    return jobs
 
 
 def bounds(folder, meta):
@@ -20,6 +49,8 @@ def bounds(folder, meta):
 
 def inspect(folder, meta):
     source = folder/'engine.csv.live'
+    mask = meta.get('pop_jobs', 0)
+    validate_jobs(meta.get('live_market'), mask)
     if not meta.get('live_market'):
         if source.exists():
             raise ValueError('Undeclared market backend')
@@ -49,6 +80,9 @@ def inspect(folder, meta):
         if int(a['ms']) > int(b['ms']) or any(int(a[k]) > int(b[k]) for k in COUNTERS):
             raise ValueError('Inconsistent backend counters')
     d = {k:int(points[-1][k])-int(points[0][k]) for k in COUNTERS}
+    jobs = job_deltas(points, mode, mask)
+    if mask:
+        d.update(pop_jobs=mask, population=jobs)
     extra = ('h2d','d2h','cold')
     if any(key in row for row in points for key in extra):
         if any(key not in row for row in points for key in extra):

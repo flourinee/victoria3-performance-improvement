@@ -39,7 +39,9 @@ def check_game(exe):
 
 
 def launch(exe, *, tuned=True, test_args=(), trace=None, visible=False, cuda_capture=False,
-           live_market=None, market_device=0):
+           live_market=None, market_device=0, pop_jobs=0):
+    from live_stats import validate_jobs
+    validate_jobs(live_market, pop_jobs)
     if live_market:
         from live_stats import MODES
         if (live_market not in MODES or not tuned or not test_args or not trace or cuda_capture
@@ -50,6 +52,7 @@ def launch(exe, *, tuned=True, test_args=(), trace=None, visible=False, cuda_cap
     check_game(exe)
     cmd = [str(exe), *test_args]
     env = os.environ.copy()
+    env.pop('V3PERF_POP_JOBS', None)
     if test_args:
         # Keep benchmark-only changes local to the child process.
         env = {k: v for k, v in env.items() if not k.startswith(('MIMALLOC_', 'V3PERF_'))}
@@ -75,6 +78,8 @@ def launch(exe, *, tuned=True, test_args=(), trace=None, visible=False, cuda_cap
             if live_market:
                 env['V3PERF_LIVE_MARKET'] = live_market
                 env['V3PERF_LIVE_DEVICE'] = str(market_device)
+                if pop_jobs:
+                    env['V3PERF_POP_JOBS'] = str(pop_jobs)
         if not visible:
             info.dwFlags = subprocess.STARTF_USESHOWWINDOW
             info.wShowWindow = 0
