@@ -4,6 +4,10 @@
 #include "../population/pop_fast.hpp"
 #ifdef V3_DRIVER_TEST
 #include "live_driver.hpp"
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
 #endif
 #include <cassert>
 #include <cstdio>
@@ -44,13 +48,70 @@ Output reference(const Input& in) {
     }
     return out;
 }
+
+#ifdef V3_DRIVER_TEST
+// Compare the same packed numeric operation on one CPU thread and the existing
+// worker stream. Excludes game reads, queueing and publication on both sides.
+template<class F> double median_us(F run,unsigned repetitions) {
+    using Clock=std::chrono::steady_clock;
+    std::array<double,9> samples{};
+    for(auto& sample:samples){
+        auto start=Clock::now();
+        for(unsigned i=0;i<repetitions;i++){
+            run();
+            std::atomic_signal_fence(std::memory_order_seq_cst);
+        }
+        sample=std::chrono::duration<double,std::micro>(Clock::now()-start).count()/repetitions;
+    }
+    std::sort(samples.begin(),samples.end());
+    return samples[samples.size()/2];
 }
-int main(){
+
+void timing(v3::cuda_market::live::Driver& gpu) {
+    std::mt19937_64 rng(28477);
+    const char* names[]={"qual","mig","pol"};
+    std::puts("job,rows,cpu_us,cuda_round_trip_us");
+    for(unsigned k=0;k<kinds;k++){
+        for(auto& in:inputs){
+            in={Kind(k),k==qualification?0u:unsigned(rng()%(k==migration?16:2)),{}};
+            if(k==qualification){
+                in.v[0]=1+rng()%99999;
+                for(unsigned j=1;j<=lanes;j++)in.v[j]=rng()%1000000000;
+            }else if(k==migration){
+                in.v[0]=rng()%5000000;in.v[1]=in.v[0]+1+rng()%5000000;
+                in.v[2]=1+rng()%1000000;in.v[3]=25000;in.v[4]=20000;
+                in.v[5]=5000;in.v[6]=25000;in.v[7]=100000000;
+            }else{
+                for(unsigned j=0;j<6;j++)in.v[j]=1+rng()%5000000;
+            }
+        }
+        for(unsigned n:{1u,8u,16u,64u,batch}){
+            std::memcpy(static_cast<void*>(gpu.host),inputs,n*sizeof(Input));
+            for(unsigned i=0;i<n;i++)expected[i]=reference(inputs[i]);
+            auto host=[&]{for(unsigned i=0;i<n;i++)actual[i]=compute(inputs[i]);};
+            auto device=[&]{if(!gpu.run_population(n))std::abort();};
+            host();device();
+            const double cpu=median_us(host,1+65536/n);
+            const double cuda=median_us(device,128);
+            assert(!std::memcmp(actual,expected,n*sizeof(Output)));
+            assert(!std::memcmp(gpu.results,expected,n*sizeof(Output)));
+            std::printf("%s,%u,%.4f,%.4f\n",names[k],n,cpu,cuda);
+        }
+    }
+}
+#endif
+}
+int main([[maybe_unused]] int argc,[[maybe_unused]] char** argv){
     std::mt19937_64 rnd(529340);
 #ifdef V3_DRIVER_TEST
     v3::cuda_market::live::Driver gpu;
     assert(gpu.init(0));
     assert(!gpu.run_population(0) && !gpu.run_population(batch+1));
+    if(argc==2 && !std::strcmp(argv[1],"--timing")){
+        timing(gpu);
+        return 0;
+    }
+    assert(argc==1);
 #endif
     for(unsigned kind=0;kind<kinds;++kind){
         for(unsigned turn=0;turn<256;++turn){

@@ -53,6 +53,21 @@ python -B scripts/market_reuse.py .local/cuda/engine.csv.market
 
 在 full-gpu 中，第二版只传输有效行。未就绪时可直接在当前数值副本上完成计算，计入 cold。旁路模式下 cold 也核对全部六个输出。h2d 和 d2h 为累积上行与下行字节，旧版没有这两列时按任务数与固定结构大小估算。设备批次耗时可与游戏线程重叠，不能从整窗耗时中直接相减。
 
+### 人口数值实验
+
+`-LiveMarket` 构建可在完整订单模式下附加 `--pop-jobs`。默认值 0，只计算市场。选择职业资格用 1，迁移份额用 2，政治运动支持度用 4，组合时相加。7 同时启用三者。原版、普通启动、多人游戏、CPU 对照和基础订单模式均不启用人口 CUDA。单机自选档先验证再计时，两个命令各自启动一个进程。
+
+~~~powershell
+python -B scripts/test_live.py
+./.local/pop_jobs_driver_test.exe --timing
+python -B scripts/benchmark.py tuned --save "<存档>" --game-dir "<隔离游戏目录>" --user-dir "<无 Mod 设置>" --live-market full-verify --pop-jobs 7 --vram-stats
+python -B scripts/benchmark.py tuned --save "<存档>" --game-dir "<隔离游戏目录>" --user-dir "<无 Mod 设置>" --live-market full-gpu --pop-jobs 7 --vram-stats
+~~~
+
+[数值测试](../native/cuda/pop_jobs_test.cpp)逐项对照现有 CPU 实现。每种任务检查 65,280 项，包括长度 1、255、256，覆盖特殊比例、零分母、符号及回绕边界。可选的 `--timing` 使用固定种子的合成数据，对每个批量取 9 组均值的中位数。CPU 为单线程打包数据上的相同算式，CUDA 包含上传、内核、回传和工作线程同步。两侧都不含游戏对象读取、排队或发布。此项仅用于判断延迟量级。
+
+[实时计数](../scripts/live_stats.py)按掩码读取 `qual`、`mig`、`pol`。每组依次为请求、入队、发布、命中、旁路核对、实际采用、批数、批次累计微秒。资格按最多 8 个普通职业一组，迁移按来源与目的地配对，支持度按有正支持的单个人口组。每项上行 80 字节、下行 64 字节。市场的 `h2d` 和 `d2h` 单独统计。任务可跨越计数窗，发布量不能当作实际采用量。采样缺列、计数倒退、校验失败、组内掩码改变均拒绝比较。零命中保留作未获复用的证据。
+
 ### 显存余量与对照条件
 
 采集显存或运行实时市场实验时，脚本在游戏启动前通过 nvidia-smi 读取各张 NVIDIA 卡的空闲 MiB。渲染器和计算设备可以不同。实验机测得仅渲染就可能使用 5 GiB 以上，因此默认要求每张卡至少空闲 6,144 MiB，支持按实测环境显式设置 --min-free-vram-mib。读数不可用或不足时本轮不启动。普通未开启这两项的启动流程不受影响。检查只反映启动当时的余量，不保证运行期间其他进程不会分配显存。
