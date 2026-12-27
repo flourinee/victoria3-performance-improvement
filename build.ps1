@@ -139,6 +139,9 @@ Build-Target native/population/migration_test.cpp -o .local/migration_test.exe
 Build-Target native/population/migration_commit_test.cpp @traceFlags -o .local/migration_commit_test.exe
 Build-Target native/economy/state_trades_fast_test.cpp @traceFlags -o .local/state_trades_fast_test.exe
 Build-Target native/economy/employment_candidates_test.cpp -o .local/employment_candidates_test.exe
+Build-Target native/cuda/market_resident_test.cpp @traceFlags -o .local/market_resident_test.exe
+& .local\market_resident_test.exe
+if ($LASTEXITCODE -ne 0) { throw "Resident market test failed" }
 Build-Target native/economy/market_delta_fast_test.cpp @traceFlags -o .local/market_delta_fast_test.exe
 Build-Target native/economy/queue_eval_fast_test.cpp @traceFlags @queueFlags -o .local/queue_eval_fast_test.exe
 $env:Path = "$(Resolve-Path $out);$env:Path"

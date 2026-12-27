@@ -22,6 +22,12 @@ def main():
         if error is None:
             if proc.returncode or 'mismatches=0' not in output:
                 raise RuntimeError(f'{proc.returncode}: {diagnostic} {output}')
+            for name in ('one', 'sparse', 'dense'):
+                for path in ('resident', 'pattern'):
+                    prefix = f'{path} case={name} '
+                    rows = [line for line in output.splitlines() if line.startswith(prefix)]
+                    if len(rows) != 1 or not rows[0].endswith('mismatches=0'):
+                        raise RuntimeError(f'Missing or failed CPU/GPU test {prefix}')
             print(output, end='')
         elif proc.returncode != 1 or error not in diagnostic:
             raise RuntimeError(f'expected {error!r}, got {proc.returncode}: {diagnostic}')

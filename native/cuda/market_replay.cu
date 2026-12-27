@@ -1,6 +1,6 @@
 // Optional CUDA shadow evaluation of independent market snapshots.
 // No game imports, native pointers or simulator writes.
-#include "market_gpu.cuh"
+#include "market_hybrid.cuh"
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -197,6 +197,134 @@ void scenarios(DeviceBatch& gpu,const Request* in,Result* out,const Result* expe
                 n,(cpu[7]+cpu[8])/2,(device[7]+device[8])/2);
 }
 
+// Synthetic edit streams are deliberately separate from the raw capture:
+// a record's position in the file does not imply a live scheduling boundary.
+void hybrid_scenarios(const Request* in, Result* out, const Result* expected, unsigned n, int threads) {
+    Hybrid hybrid(n);
+    U epoch=0;
+    std::vector<Result> oracle(n);
+    std::vector<Request> base(in,in+n);
+    const auto reject=[](auto call) {
+        try {call();} catch(const std::invalid_argument&){return;}
+        throw std::runtime_error("expected journal rejection");
+    };
+    hybrid.bind(in,n,n,++epoch);
+    std::copy_n(expected,n,out);
+    hybrid.begin(epoch);
+    const I first=123;
+    hybrid.append(0,1,&first,1);
+    reject([&]{hybrid.commit(out,n,threads,epoch+1);});
+    verify(out,expected,n,"stale result");
+    reject([&]{hybrid.begin(epoch);});
+    hybrid.bind(in,n,n,++epoch);
+    hybrid.begin(epoch);
+    hybrid.append(0,1,&first,1);
+    reject([&]{hybrid.append(0,1,&first,1);});
+    reject([&]{hybrid.commit(out,n,threads,epoch);});
+    verify(out,expected,n,"invalid journal");
+    hybrid.bind(in,n,n,++epoch);
+    hybrid.begin(epoch);
+    hybrid.commit(out,n,threads,epoch);
+    verify(out,expected,n,"empty journal");
+    const auto stale = hybrid.pattern();
+    hybrid.begin(epoch);
+    hybrid.commit(out,n,threads,epoch);
+    reject([&]{hybrid.repeat(stale,nullptr,0);});
+    hybrid.bind(in,n,n,++epoch);
+    hybrid.begin(epoch);
+    hybrid.append(0,1,&first,1);
+    hybrid.commit(out,n,threads,epoch);
+    const auto token=hybrid.pattern();
+    reject([&]{hybrid.repeat(token,&first,0);});
+    for (unsigned mode : {0u,1u,2u}) {
+        // Change one arbitrary row on every request, all rows on 1/16
+        // requests, or all rows everywhere. Then undo these changes.
+        unsigned step=mode==1 ? 16 : 1;
+        const auto mask=[&](unsigned i) {
+            return mode==0 ? 1u<<(i%in[i].count) : (1u<<in[i].count)-1;
+        };
+        unsigned rows=0;
+        for (unsigned i=0;i<n;i++) {
+            base[i]=in[i];
+            if (i%step==0) for (unsigned j=0;j<in[i].count;j++) {
+                if (!(mask(i)&(1u<<j)))continue;
+                base[i].rows[j].delta=I(U(in[i].rows[j].delta)+100000+j);
+                ++rows;
+            }
+            oracle[i]=evaluate(base[i]);
+        }
+        // For a producer with a stable pattern, provide contiguous order
+        // values in the agreed slot/row order. Report extraction separately.
+        std::array<std::vector<I>,2> columns;
+        for (auto& c:columns)c.resize(rows);
+        auto gather=[&](const Request* src,I* dst){
+            for(unsigned i=0;i<n;i+=step) {
+                const unsigned bits=mask(i);
+                for (unsigned j=0;j<in[i].count;j++)
+                    if(bits&(1u<<j))*dst++=src[i].rows[j].delta;
+            }
+        };
+        std::array<double,12> gathers{};
+        for(unsigned pass=0;pass<14;pass++){
+            const unsigned side=pass%2;
+            const double us=elapsed([&]{gather(side?in:base.data(),columns[side].data());});
+            if(pass>=2) gathers[pass-2]=us;
+        }
+        std::sort(gathers.begin(),gathers.end());
+        std::array<double,3> bind_times{},times{},repeat_times{},first_times{};
+        std::array<size_t,3> bytes{};
+        const unsigned splits[]={0,n,n*3/4};
+        for (unsigned k=0;k<3;k++){
+            std::copy_n(expected,n,out);
+            bind_times[k]=elapsed([&]{hybrid.bind(in,n,splits[k],++epoch);});
+            std::array<double,12> elapsed_times{};
+            for(unsigned run=0;run<14;run++){
+                const bool changed=(run%2)==0;
+                const Request* src=changed?base.data():in;
+                const double us=elapsed([&] {
+                    hybrid.begin(epoch);
+                    for(unsigned i=0;i<n;i+=step) {
+                        I v[max_rows];
+                        unsigned len=0;
+                        const auto bits=mask(i);
+                        for(unsigned j=0;j<in[i].count;j++)
+                            if(bits&(1u<<j)) v[len++]=src[i].rows[j].delta;
+                        hybrid.append(i,bits,v,len);
+                    }
+                    hybrid.commit(out,n,threads,epoch);
+                });
+                if (run==0) first_times[k]=us;
+                verify(out,changed?oracle.data():expected,n,"resident multi-row");
+                if(run>=2)elapsed_times[run-2]=us;
+            }
+            bytes[k]=hybrid.upload_bytes()+sizeof(Result)*hybrid.device_jobs();
+            std::sort(elapsed_times.begin(),elapsed_times.end());
+            times[k]=(elapsed_times[5]+elapsed_times[6])/2;
+            const auto pattern=hybrid.pattern();
+            for(unsigned run=0;run<14;run++){
+                const double us=elapsed([&] {
+                    hybrid.repeat(pattern, columns[run%2].data(),rows);
+                    hybrid.commit(out,n,threads,epoch);
+                });
+                verify(out,run%2?expected:oracle.data(),n,"resident stable pattern");
+                if(run>=2)elapsed_times[run-2]=us;
+            }
+            std::sort(elapsed_times.begin(),elapsed_times.end());
+            repeat_times[k]=(elapsed_times[5]+elapsed_times[6])/2;
+        }
+        std::printf("resident case=%s jobs=%u rows=%u cpu_us=%.3f gpu_us=%.3f split_us=%.3f "
+                    "cpu_bind_us=%.3f gpu_bind_us=%.3f split_bind_us=%.3f "
+                    "gpu_bytes=%zu split_bytes=%zu mismatches=0\n",
+                    mode==0?"one":mode==1?"sparse":"dense",(n+step-1)/step,rows,
+                    times[0],times[1],times[2],bind_times[0],bind_times[1],bind_times[2],bytes[1],bytes[2]);
+        std::printf("pattern case=%s gather_us=%.3f cpu_us=%.3f gpu_us=%.3f split_us=%.3f "
+                    "cpu_first_us=%.3f gpu_first_us=%.3f split_first_us=%.3f mismatches=0\n",
+                    mode==0?"one":mode==1?"sparse":"dense",(gathers[5]+gathers[6])/2,
+                    repeat_times[0],repeat_times[1],repeat_times[2],
+                    first_times[0],first_times[1],first_times[2]);
+    }
+}
+
 int number(const wchar_t* w) {
     const auto text=std::filesystem::path(w).string();
     const char* s=text.c_str();
@@ -249,6 +377,7 @@ int wmain(int argc,wchar_t** argv) try {
     bench(gpu,in.ptr,out.ptr,expected.data(),n,threads);
     deduplicate(gpu,in.ptr,out.ptr,expected.data(),n,threads);
     scenarios(gpu,in.ptr,out.ptr,expected.data(),n,threads);
+    hybrid_scenarios(in.ptr,out.ptr,expected.data(),n,threads);
     return 0;
 } catch(const std::exception& ex) {
     std::fprintf(stderr,"market replay failed: %s\n",ex.what());
