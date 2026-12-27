@@ -94,6 +94,10 @@ class PatchPairTest(unittest.TestCase):
         order = [self.a, self.b, b2, a2]
         result = cp.series(order, self.builds)
         self.assertEqual(result['paired_ratios'], [1.0, 1.0])
+        reverse = [self.b, self.a, a2, b2]
+        self.assertEqual(cp.series(reverse, self.builds, 'baab')['paired_ratios'], [1.0,1.0])
+        with self.assertRaises(ValueError):
+            cp.series(order, self.builds, 'baab')
         for bad in (order[:-1], order[:3]+[self.a], [self.b,self.a,b2,a2]):
             with self.assertRaises(ValueError):
                 cp.series(bad, self.builds)

@@ -38,7 +38,13 @@ def check_game(exe):
         raise RuntimeError('已有 V3 进程，未启动或修改任何游戏。')
 
 
-def launch(exe, *, tuned=True, test_args=(), trace=None, visible=False, cuda_capture=False):
+def launch(exe, *, tuned=True, test_args=(), trace=None, visible=False, cuda_capture=False,
+           live_market=None, market_device=0):
+    if live_market:
+        from live_stats import MODES
+        if (live_market not in MODES or not tuned or not test_args or not trace or cuda_capture
+                or type(market_device) is not int or not 0 <= market_device <= 9):
+            raise ValueError('Invalid live market benchmark configuration')
     if cuda_capture and not (tuned and test_args and trace):
         raise ValueError('CUDA capture requires a traced, tuned benchmark')
     check_game(exe)
@@ -66,6 +72,9 @@ def launch(exe, *, tuned=True, test_args=(), trace=None, visible=False, cuda_cap
             env['V3PERF_TEST_TRACE'] = str(trace)
             if cuda_capture:
                 env['V3PERF_CUDA_CAPTURE'] = '1'
+            if live_market:
+                env['V3PERF_LIVE_MARKET'] = live_market
+                env['V3PERF_LIVE_DEVICE'] = str(market_device)
         if not visible:
             info.dwFlags = subprocess.STARTF_USESHOWWINDOW
             info.wShowWindow = 0

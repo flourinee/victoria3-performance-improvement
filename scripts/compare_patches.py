@@ -10,6 +10,8 @@ import statistics
 from benchmark_install import MODULES, _file_hash
 from compare import conditions, inspect_run, valid_hash
 from mp_compare import pace
+import live_stats
+import vram
 
 QUEUE = str(Path("V3Performance/V3TaskQueue.dll"))
 
@@ -64,7 +66,19 @@ def enabled_run(folder, kind, builds):
             not stats.get('max_ideal_cores') or stats['seconds'] <= 0):
         raise ValueError("Require a rendered, enabled, no-Mod run with worker evidence")
     stats.update(window_times(folder, stats))
-    inputs = (config, (folder / 'content_load.json').read_bytes(), stats['renderer'],
+    stats['backend'] = live_stats.inspect(folder, meta)
+    if meta.get('vram_stats'):
+        stats['vram'] = vram.summary(folder, *live_stats.bounds(folder, meta), meta['adapters'])
+        if not all(row['complete'] for row in stats['vram']):
+            raise ValueError('Incomplete VRAM series')
+        backend = stats['backend']
+        if backend and not backend['backend'].endswith('cpu') and not any(
+                row['adapter'] == backend['device'] and row['dedicated_peak'] for row in stats['vram']):
+            raise ValueError('Missing CUDA adapter memory evidence')
+    elif stats['backend']:
+        raise ValueError('Live market trials require VRAM sampling')
+    inputs = (config, bool(meta.get('vram_stats')), meta.get('adapters'),
+              (folder / 'content_load.json').read_bytes(), stats['renderer'],
               stats['workers'], stats['dlc'], stats['mounted_dlc'], stats['mods_sha256'])
     return inputs, stats, errors
 
@@ -86,17 +100,33 @@ def compare_enabled(main, candidate, builds):
                 attribution='Whole builds only. Check per-path hit and fallback counters separately.')
 
 
-def series(folders, builds):
-    """Validate complete ABBA blocks without treating ticks as replicates."""
+def series(folders, builds, order="abba", backend_pair=None):
+    """Validate chronological blocks without treating individual ticks as replicates."""
+    if order not in ('abba', 'baab'):
+        raise ValueError('Expected abba or baab')
     pairing(builds['main'], builds['candidate'], builds['allow'])
     if not folders or len(folders) % 4 or len({p.resolve() for p in folders}) != len(folders):
-        raise ValueError('Expected distinct ABBA blocks')
+        raise ValueError('Expected distinct four-run blocks')
+    if backend_pair not in (None, 'basis', 'full'):
+        raise ValueError('Unknown backend comparison')
+    prefix = 'full-' if backend_pair == 'full' else ''
     ref = None
     entries = []
+    backends = {}
     seen = set()
     for i, folder in enumerate(folders):
-        kind = 'main' if i % 4 in (0, 3) else 'candidate'
-        inputs, stats, errors = enabled_run(folder, kind, builds)
+        kind = 'main' if order[i % 4] == 'a' else 'candidate'
+        # Opt in explicitly to a same-binary experiment. Both sides must
+        # match the frozen candidate. Only the live mode is varied.
+        inputs, stats, errors = enabled_run(folder, 'candidate' if backend_pair else kind, builds)
+        live = stats['backend']
+        if backend_pair:
+            kind = prefix+('cpu' if kind == 'main' else 'gpu')
+            if live.get('backend') != kind:
+                raise ValueError('Expected CPU and GPU on the same candidate build')
+        backend = (live.get('backend'), live.get('device'))
+        if backends.setdefault(kind, backend) != backend:
+            raise ValueError('Changing backend within series')
         # Reject accidental re-use even if an archive was copied to another directory.
         identity = (_file_hash(folder/'engine.csv'), _file_hash(folder/'ticks.csv'))
         if identity in seen:
@@ -115,10 +145,10 @@ def series(folders, builds):
     if valid:
         for i in range(0, len(entries), 4):
             a, b, c, d = durations[i:i+4]
-            ratios.extend([a/b, d/c])
+            ratios.extend([a/b, d/c] if order == 'abba' else [b/a, c/d])
     return dict(builds=builds, entries=entries, paired_ratios=ratios,
                 speedup=statistics.median(ratios) if ratios else None,
-                blocks=len(entries)//4,
+                blocks=len(entries)//4, order=order, backend_pair=backend_pair,
                 attribution='Screening only. Inspect hit counts, order effects and independent repeats.')
 
 
@@ -135,17 +165,20 @@ def main():
     pair.add_argument('manifest', type=Path)
     pair.add_argument('main_run', type=Path)
     pair.add_argument('candidate_run', type=Path)
-    abba = sub.add_parser('abba')
-    abba.add_argument('manifest', type=Path)
-    abba.add_argument('runs', type=Path, nargs='+')
+    for order in ('abba', 'baab'):
+        block = sub.add_parser(order)
+        block.add_argument('manifest', type=Path)
+        block.add_argument('--backend-pair', choices=['basis','full'],
+                           help='Both sides use the candidate DLL. A = CPU, B = CUDA.')
+        block.add_argument('runs', type=Path, nargs='+')
     args = parser.parse_args()
     try:
         if args.mode == 'pin':
             result = pairing(manifest(args.main_dist, args.main_commit),
                              manifest(args.candidate_dist, args.candidate_commit),
                              list(map(str, args.allow)) if args.allow else [QUEUE])
-        elif args.mode == 'abba':
-            result = series(args.runs, json.loads(args.manifest.read_text(encoding='utf-8-sig')))
+        elif args.mode in ('abba', 'baab'):
+            result = series(args.runs, json.loads(args.manifest.read_text(encoding='utf-8-sig')), args.mode, args.backend_pair)
         else:
             result = compare_enabled(args.main_run, args.candidate_run,
                                      json.loads(args.manifest.read_text(encoding='utf-8-sig')))

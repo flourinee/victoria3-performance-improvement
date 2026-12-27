@@ -1,7 +1,7 @@
 """Replay a pinned fixture or local .v3 copy in an isolated Victoria 3 user directory."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import csv
 import ctypes
 import datetime as dt
@@ -17,6 +17,8 @@ import time
 
 import psutil
 
+import live_stats
+import vram
 from benchmark_errors import ErrorHistory
 from benchmark_install import resolve_exe, verify_install
 from benchmark_save import custom_window, read_date
@@ -261,7 +263,7 @@ def read_ticks(log, offset, ticks, began):
     return offset
 
 
-def collect(game, folder, history, *, timeout=360):
+def collect(game, folder, history, *, timeout=360, monitor=False):
     log = folder / 'logs/dedicated_server.log'
     offset = 0
     began = time.perf_counter()
@@ -270,7 +272,13 @@ def collect(game, folder, history, *, timeout=360):
     cycles = ctypes.c_uint64()
     handle = ctypes.c_void_p(int(game._handle))
     query_cycles = ctypes.windll.kernel32.QueryProcessCycleTime
-    with (folder / 'ticks.csv').open('w') as ticks, (folder / 'data.csv').open('w') as data:
+    if monitor:
+        tick_ms = ctypes.windll.kernel32.GetTickCount64
+        tick_ms.restype = ctypes.c_uint64
+        (folder/'clock_ms.txt').write_text(str(tick_ms()))
+    with (vram.Monitor(folder, game.pid, began) if monitor else nullcontext(),
+          (folder / 'ticks.csv').open('w') as ticks,
+          (folder / 'data.csv').open('w') as data):
         while game.poll() is None:
             now = time.perf_counter() - began
             if now > timeout:
@@ -393,9 +401,14 @@ def prepare_custom(save, user_dir, folder):
 
 
 def replay(profile, navy_copy=False, *, vulkan=False, late=False, war=None, year=None,
-           game_dir=None, save=None, user_dir=None, visible=False, cuda_capture=False):
+           game_dir=None, save=None, user_dir=None, visible=False, cuda_capture=False,
+           live_market=None, market_device=0, vram_stats=False, min_free_vram_mib=6144):
     preparing = profile == 'seed1914'
     tuned = profile not in ('base', 'seed1914')
+    if (live_market or vram_stats) and save is None:
+        raise ValueError('Market and GPU memory experiments require --save')
+    if live_market and (not tuned or cuda_capture or live_market not in live_stats.MODES):
+        raise ValueError('Invalid live market configuration')
     if cuda_capture and not tuned:
         raise ValueError('CUDA capture requires the tuned profile')
     if save is not None and (navy_copy or late or war is not None or year is not None or preparing):
@@ -423,6 +436,10 @@ def replay(profile, navy_copy=False, *, vulkan=False, late=False, war=None, year
         meta['mods_sha256'] = mod_digest(content)
     if cuda_capture:
         meta['cuda_capture'] = True
+    if live_market:
+        meta.update(live_market=live_market, market_device=market_device)
+    if live_market or vram_stats:
+        meta.update(vram_stats=True, min_free_vram_mib=min_free_vram_mib)
     meta.update(files_verified=install, profile=profile, visible=visible,
                 settings_sha256=digest(folder / 'pdx_settings.json'))
     with exclusive_run():
@@ -525,8 +542,12 @@ def run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing):
         # Copying the input and hashing a large playset can outlast a launcher handoff.
         if meta['files_verified'] != verify_install(exe, tuned=tuned):
             raise RuntimeError('准备期间安装文件有变动')
+        if meta.get('vram_stats'):
+            meta['vram_free_before_mib'] = vram.preflight(meta['min_free_vram_mib'])
+            meta['adapters'] = vram.adapters()
         game = launch(exe, tuned=tuned, test_args=args, trace=folder / 'engine.csv',
-                      visible=meta['visible'], cuda_capture=meta.get('cuda_capture', False))
+                      visible=meta['visible'], cuda_capture=meta.get('cuda_capture', False),
+                      live_market=meta.get('live_market'), market_device=meta.get('market_device', 0))
         meta.update(pid=game.pid, exit_code=None, error_log_sha256=[])
         print(folder, game.pid, flush=True)
         command = game.cmdline()
@@ -544,7 +565,10 @@ def run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing):
             if preparing:
                 collect(game, folder, history, timeout=5400)
             elif meta.get('custom_save') or meta['year'] == 1878:
-                collect(game, folder, history, timeout=900)
+                if meta.get('vram_stats'):
+                    collect(game, folder, history, timeout=900, monitor=True)
+                else:
+                    collect(game, folder, history, timeout=900)
             elif meta['year'] == 1920:
                 collect(game, folder, history, timeout=600)
             else:
@@ -597,6 +621,11 @@ def run_and_measure(options):
         days = window_days(meta['year'], meta['month'])
     stats = measure(directory, start, days=days)
     stats['state_sha256'] = state_digest(directory / 'save games/autosave.v3', checkpoint)
+    if meta.get('vram_stats'):
+        stats['vram'] = vram.summary(directory, *live_stats.bounds(directory, meta), meta['adapters'])
+        (directory/'vram.json').write_text(json.dumps(stats['vram'], indent=2), encoding='utf8')
+    if meta.get('live_market'):
+        stats['live_market'] = live_stats.inspect(directory, meta)
     (directory / 'results.json').write_text(json.dumps(stats, indent=2))
     print(stats)
 
@@ -605,6 +634,11 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('profile', choices=['base', 'tuned'])
     parser.add_argument('--navy-copy', action='store_true')
+    parser.add_argument('--live-market', choices=live_stats.MODES, help='单机市场实验，需 -LiveMarket 构建')
+    parser.add_argument('--market-device', type=int, choices=range(10), default=0)
+    parser.add_argument('--vram-stats', action='store_true', help='记录本进程各适配器的独立与共享显存')
+    parser.add_argument('--min-free-vram-mib', type=int, default=6144,
+                        help='显存或市场实验启动前每张 NVIDIA 卡所需的最少空闲 MiB，默认 6144')
     parser.add_argument('--cuda-capture', action='store_true', help='仅诊断版单机，记录市场数值供 CUDA 离线核对')
     parser.add_argument('--game-dir', type=Path, help='游戏根目录、binaries 目录或 victoria3.exe')
     parser.add_argument('--visible', action='store_true', help='显示自动基准游戏窗口，两组须使用相同选项')

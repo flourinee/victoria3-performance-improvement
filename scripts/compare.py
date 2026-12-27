@@ -18,6 +18,8 @@ def valid_hash(value):
 
 
 def conditions(meta):
+    if str(meta.get('live_market', '')).endswith('verify'):
+        raise ValueError('Shadow runs are not performance evidence')
     if meta.get('cuda_capture'):
         raise ValueError('Market capture is diagnostic only, not a performance run')
     args = meta['command'][1:]
@@ -32,7 +34,7 @@ def conditions(meta):
         plan = tuple(meta.get(key) for key in
                      ('save_sha256', 'content_sha256', 'start', 'end', 'days', 'checkpoint', 'until'))
     return ([arg for arg in args if not arg.startswith('-userdir=')], meta.get('settings_sha256'),
-            plan, meta.get('visible', False))
+            plan, meta.get('visible', False), bool(meta.get('vram_stats')))
 
 
 def engine_proof(meta, records):
