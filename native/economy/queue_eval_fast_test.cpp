@@ -721,6 +721,72 @@ void test_qev2_c_8f72b0_switch() {
     }
 }
 
+void test_long_queue_and_ranges() {
+    static qe::QueueCountIndex one{};
+    static qe::MultiOwnerCountIndex multi{};
+    FakeCountry a, b, investor;
+    FakeBType types[2]{};
+    fake_env::g_countries = {a.raw, b.raw, investor.raw};
+    a.foreign_ids.assign(8, 2);
+    b.foreign_ids.assign(3, 2);
+    a.finalize();
+    b.finalize();
+    for (int n : {0, 1, 255, 256, 257, 1024}) {
+        for (int mode = 0; mode < 4; ++mode) {
+            investor.govt.resize(n);
+            int counts[3][2]{};
+            for (int i = 0; i < n; ++i) {
+                const int sid = (mode == 1) ? i % 3 : i / 512;
+                const int t = mode == 1 ? i % 2 : int(i == n-1);
+                const bool active = mode != 3 && (mode != 2 || i % 4);
+                investor.govt[i].init(sid, types[t].raw, active);
+                counts[sid][t] += active;
+            }
+            investor.finalize();
+            one.reset_for_epoch(1, 1);
+            multi.reset_for_epoch(1, 1);
+            bool built = false;
+            assert(one.ensure_queue(1, 1, investor.raw + 0xb28, built) && built);
+            assert(multi.ensure_owner(1, 1, a.raw, fake_env::get_country, built) && built);
+            auto check = [&](bool both) {
+                for (unsigned s = 0; s < 3; ++s) for (int t = 0; t < 2; ++t) {
+                    unsigned expected = counts[s][t];
+                    assert(one.lookup_count(investor.raw + 0xb28, s, types[t].raw) == expected);
+                    assert(multi.lookup_count(a.raw, s, types[t].raw) == 8*expected);
+                    if (both) assert(multi.lookup_count(b.raw, s, types[t].raw) == 3*expected);
+                }
+            };
+            check(false);
+            for (int i = 0; i < n; i++) {
+                if (i == 2) assert(multi.ensure_owner(1, 1, b.raw, fake_env::get_country, built) && built);
+                auto* row = investor.govt[i].raw;
+                const int t = qe::load_pod<const void*>(row+8) == types[1].raw;
+                const bool active = !row[0x40];
+                counts[qe::load_pod<unsigned>(row)][t] += active ? 1 : -1;
+                row[0x40] = active;
+                assert(one.apply_entry_flip(1,1,row,active));
+                assert(multi.apply_entry_flip(1,1,row,active));
+                check(i >= 2);
+            }
+        }
+    }
+#ifdef V3_QUEUE_RANGES
+    qe::FlipRange cached{};
+    qe::QueueSpan spans[] = {{100, 388}, {172, 316}, {101, 317}, {172, 316}};
+    qe::OwnerEntry owners[] = {{a.raw,0,3}, {b.raw,3,4}};
+    for (unsigned addr : {100, 101, 172, 173, 244, 316, 317, 388, 90, 100, 172}) {
+        if (!cached.matches(addr, 2, 4)) cached.rebuild(addr, owners, 2, spans, 4);
+        int expected[2]{};
+        for (int i=0;i<4;i++)
+            if (spans[i].lo <= addr && addr < spans[i].hi &&
+                (addr-spans[i].lo)%qe::kQueueEntryStride == 0) ++expected[i==3];
+        for (unsigned i=0;i<cached.n;i++) expected[cached.hits[i].owner] -= cached.hits[i].mult;
+        assert(!expected[0] && !expected[1]);
+    }
+#endif
+    fake_env::reset();
+}
+
 void test_reload_during_scope() {
     qe::InvScopeState scope;
     scope.enter();
@@ -855,6 +921,7 @@ int main() {
     test_domestic_sum_across_queue_eviction();
     test_qev2_c_8f72b0_switch();
     test_qev_diag_snapshot_contract();
+    test_long_queue_and_ranges();
     test_reload_during_scope();
 #ifdef V3_PROFILE
     test_score_self_time();

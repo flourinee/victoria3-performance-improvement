@@ -166,9 +166,91 @@ struct OwnerEntry {
     std::uint32_t span_end = 0;
 };
 
+#if defined(V3_QUEUE_METRICS)
+inline std::atomic<unsigned long long> long_scans{}, saved_adds{}, range_hits{}, range_misses{};
+#endif
+
+#if defined(V3_QUEUE_RUNS)
+// Coalesce adjacent active keys during an index build only. Entries, order
+// and the address spans used for later flips remain the engine's originals.
+template<class Index>
+inline bool add_runs(Index& index, const unsigned char* key, const unsigned char* data,
+                     std::int32_t len) noexcept {
+    std::uint32_t state = 0;
+    const void* type = nullptr;
+    std::int32_t count = 0;
+#ifdef V3_QUEUE_METRICS
+    unsigned saved = 0;
+#endif
+    for (int i = 0; i < len; ++i, data += kQueueEntryStride) {
+        if (!load_pod<std::uint8_t>(data + 0x40)) continue;
+        const auto sid = load_pod<std::uint32_t>(data);
+        const auto bt = load_pod<const void*>(data + 8);
+        if (count && sid == state && bt == type) {
+            ++count;
+#ifdef V3_QUEUE_METRICS
+            ++saved;
+#endif
+        } else {
+            if (count && !index.add_count(key, state, type, count)) return false;
+            state = sid;
+            type = bt;
+            count = 1;
+        }
+    }
+    if (count && !index.add_count(key, state, type, count)) return false;
+#ifdef V3_QUEUE_METRICS
+    long_scans.fetch_add(1, std::memory_order_relaxed);
+    saved_adds.fetch_add(saved, std::memory_order_relaxed);
+#endif
+    return true;
+}
+#endif
+
+#ifdef V3_QUEUE_RANGES
+// Between consecutive span endpoints, membership cannot change. Only reuse
+// for the same address residue mod stride. Multiple owners and overlapping
+// repeated spans contribute independent multiplicities in native order.
+struct FlipRange {
+    struct Hit { std::uint32_t owner, mult; };
+    Hit hits[kMaxCachedOwners]{};
+    std::uintptr_t lo{}, hi{}, residue{};
+    std::uint32_t n{}, owners{}, spans{};
+    bool matches(std::uintptr_t addr, unsigned no, unsigned ns) const noexcept {
+        return no == owners && ns == spans && lo <= addr && addr < hi &&
+               addr % kQueueEntryStride == residue;
+    }
+    void rebuild(std::uintptr_t addr, const OwnerEntry* owner, unsigned no,
+                 const QueueSpan* span, unsigned ns) noexcept {
+        lo = 0;
+        hi = UINTPTR_MAX;
+        residue = addr % kQueueEntryStride;
+        owners = no;
+        spans = ns;
+        n = 0;
+        for (unsigned oi = 0; oi < no; ++oi) {
+            std::uint32_t mult = 0;
+            for (auto si = owner[oi].span_begin; si < owner[oi].span_end; ++si) {
+                const auto& s = span[si];
+                if (addr < s.lo) {
+                    if (s.lo < hi) hi = s.lo;
+                } else if (addr >= s.hi) {
+                    if (s.hi > lo) lo = s.hi;
+                } else {
+                    if (s.lo > lo) lo = s.lo;
+                    if (s.hi < hi) hi = s.hi;
+                    if ((addr - s.lo) % kQueueEntryStride == 0) ++mult;
+                }
+            }
+            if (mult) hits[n++] = {oi, mult};
+        }
+    }
+};
+#endif
+
 // Trivial-POD, zero-alloc multi-owner active-queue count index for 0x0dda628..0x0dda7a5.
 // Generation-stamped open-addressed table gives O(1) invalidation across epochs and owners,
-// and supports O(1) span-multiplicity delta updates when 0x08f78f0 flips entry[0x40].
+// and supports span-multiplicity delta updates when 0x08f78f0 flips entry[0x40].
 struct MultiOwnerCountIndex {
     static_assert((kCountMapSlots & (kCountMapSlots - 1)) == 0);
 
@@ -190,6 +272,9 @@ struct MultiOwnerCountIndex {
     std::uint64_t evict_resets = 0;
 #endif
 
+#ifdef V3_QUEUE_RANGES
+    FlipRange recent{};
+#endif
     OwnerEntry owners[kMaxCachedOwners]{};
     QueueSpan spans[kMaxCachedSpans]{};
     Slot slots[kCountMapSlots]{};
@@ -204,6 +289,9 @@ struct MultiOwnerCountIndex {
         map_used = 0;
         owner_count = 0;
         span_count = 0;
+#ifdef V3_QUEUE_RANGES
+        recent.hi = 0;
+#endif
     }
 
     bool matches_epoch(std::uint64_t inv_ep, std::uint64_t cnt_ep) const noexcept {
@@ -282,6 +370,9 @@ struct MultiOwnerCountIndex {
         const std::uintptr_t lo = reinterpret_cast<std::uintptr_t>(data);
         const std::size_t bytes = static_cast<std::size_t>(len) * kQueueEntryStride;
         spans[span_count++] = QueueSpan{lo, lo + bytes};
+#ifdef V3_QUEUE_RUNS
+        if (len >= 256) return add_runs(*this, owner, data, len);
+#endif
 
         const unsigned char* cur = data;
         const unsigned char* const end = data + bytes;
@@ -375,7 +466,7 @@ struct MultiOwnerCountIndex {
         return true;
     }
 
-    // O(1) span-multiplicity delta update on entry[0x40] flip from 0x096e8ba / 0x096ea8d.
+    // Exact span-multiplicity delta update on entry[0x40] flip from 0x096e8ba / 0x096ea8d.
     // Returns false only if an unexpected map overflow/underflow occurs (caller bumps count_epoch).
     bool apply_entry_flip(std::uint64_t inv_ep, std::uint64_t cnt_ep,
                           const unsigned char* entry, bool new_active) noexcept {
@@ -387,6 +478,24 @@ struct MultiOwnerCountIndex {
         const void* const bt = load_pod<const void*>(entry + 0x08u);
         const std::int32_t sign = new_active ? 1 : -1;
 
+#ifdef V3_QUEUE_RANGES
+        if (span_count >= 8) {
+            if (!recent.matches(addr, owner_count, span_count)) {
+                recent.rebuild(addr, owners, owner_count, spans, span_count);
+#ifdef V3_QUEUE_METRICS
+                range_misses.fetch_add(1, std::memory_order_relaxed);
+#endif
+            }
+#ifdef V3_QUEUE_METRICS
+            else range_hits.fetch_add(1, std::memory_order_relaxed);
+#endif
+            for (unsigned i = 0; i < recent.n; ++i) {
+                const auto hit = recent.hits[i];
+                if (!add_count(owners[hit.owner].owner, sid, bt, sign * int(hit.mult))) return false;
+            }
+            return true;
+        }
+#endif
         for (std::uint32_t oi = 0; oi < owner_count; ++oi) {
             const OwnerEntry& oe = owners[oi];
             std::int32_t mult = 0;
@@ -533,6 +642,9 @@ struct QueueCountIndex {
 
         auto scan = [&]() noexcept -> bool {
             if (len == 0) return true;
+#ifdef V3_QUEUE_RUNS
+            if (len >= 256) return add_runs(*this, queue, data, len);
+#endif
             const std::size_t bytes = static_cast<std::size_t>(len) * kQueueEntryStride;
             const unsigned char* cur = data;
             const unsigned char* const end = data + bytes;

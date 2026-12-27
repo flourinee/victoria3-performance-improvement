@@ -116,6 +116,9 @@ bool prepare(unsigned char*, bool);
 void stats(unsigned long long*);
 }
 namespace v3::queue_eval_fast {
+#ifdef V3_QUEUE_METRICS
+void experiment_stats(unsigned long long*) noexcept;
+#endif
 bool prepare(unsigned char*, bool);
 void stats(unsigned long long*);
 }
@@ -459,6 +462,18 @@ extern "C" __declspec(dllexport) size_t WINAPI V3FormatDiagSummary(char* buf, si
         return 0;
     }
     size_t n = static_cast<size_t>(wrote);
+#ifdef V3_QUEUE_METRICS
+    unsigned long long q[4]{};
+    v3::queue_eval_fast::experiment_stats(q);
+    wrote = std::snprintf(buf + n, cap - n,
+        "[queue_experiment] long_scans=%llu saved_adds=%llu range_hits=%llu range_misses=%llu\n",
+        q[0], q[1], q[2], q[3]);
+    if (wrote < 0 || static_cast<size_t>(wrote) >= cap - n) {
+        buf[n] = 0;
+        return n;
+    }
+    n += static_cast<size_t>(wrote);
+#endif
     if (unlock & v3::mp_unlock::kUnlockJoinCombat) {
         unsigned long long counts[4]{};
         v3::join_deflate::combat_stats(counts);

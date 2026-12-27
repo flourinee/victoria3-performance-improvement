@@ -610,6 +610,15 @@ bool prepare(unsigned char* base, bool enabled) {
     return true;
 }
 
+#ifdef V3_QUEUE_METRICS
+void experiment_stats(unsigned long long* out) noexcept {
+    out[0] = long_scans.load(std::memory_order_relaxed);
+    out[1] = saved_adds.load(std::memory_order_relaxed);
+    out[2] = range_hits.load(std::memory_order_relaxed);
+    out[3] = range_misses.load(std::memory_order_relaxed);
+}
+#endif
+
 void stats(unsigned long long* out) {
     if (!out) return;
     if (!image) { out[0] = out[1] = out[2] = out[3] = out[4] = 0; return; }
