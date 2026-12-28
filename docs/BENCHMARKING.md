@@ -138,6 +138,30 @@ python -B scripts/ordered_sweep.py "<清单.json>" "<B1>" "<A1>" "<A2>" "<B2>" -
 - `h2d` 为实际上传量，包含基础量补丁、头和增量。`dense` 按相同任务数和行数估算 `plain` 的上传量。前四档每件回传 24 字节，混合档 48 字节。`d2h` 按完成件数估算，跨采样边界的在途任务可能造成小幅偏差。
 - `rebase_hits` 是更新基础量后在评分入口完全匹配的商品次数，不代表全部及时完成。`urgent` 为预取队列新接收的请求，`mixed` 是同时从两条队列取数的批次，`reordered` 指在较晚提交批次之后才观察到完成的较早批次。核对 `bad_order`、`stale`、`mismatch` 和 `error` 均为零。
 
+#### 按规模和命中率分流
+
+使用同一个 `-OrderedBatch` 包，固定存档、渲染设置、预取深度和流数。下面四档都保留显存常驻和价格副本。先用 `verify` 对照原生输出，再使用 `gpu` 允许经校验的结果写回。这里的 `gpu` 表示允许消费 GPU 结果，仍允许 CPU 直算。
+
+| `--ordered-pipeline` | 实验差异 |
+|---|---|
+| `hybrid` | 上一版对照。遍历州列表、更新历史基础量，全部商品组提取快照 |
+| `lean` | 省去州列表预取、基础量刷新及预测副本复制，全部商品组仍进批处理 |
+| `size` | 在轻量路径上将 1–2 件商品的组直接留给 CPU |
+| `adaptive` | 在轻量路径上将单件商品直接留给 CPU，其余按分组近期命中率、及时率和流占用情况选择执行路径 |
+
+~~~powershell
+python -B scripts/benchmark.py tuned --game-dir "<隔离游戏目录>" --save "<存档副本.v3>" --user-dir "<只读设置来源>" --ordered-batch verify --ordered-pipeline adaptive --ordered-depth 64 --ordered-streams 3
+python -B scripts/ordered_sweep.py "<清单.json>" "<上一版目录>" "<轻量目录>" "<按规模目录>" "<动态目录>" --pipelines --baseline hybrid
+python -B scripts/ordered_sweep.py "<清单.json>" "<A1>" "<B1>" "<B2>" "<A2>" --pipelines --baseline size --paired abba
+~~~
+
+最后一条命令的 A 为固定规模，B 为动态分流。两边都使用新进程。与作者主线的比较使用 `compare_patches.py` 的独立构建清单。不要用同包速度代替主线结果。
+
+- `small`、`cold`、`busy_cpu` 分别记录因规模、历史反馈、全部流占用而直接交给 CPU 的商品组。`gpu_vectors` 是进入批处理的组数，允许使用已有缓存或在结果迟到时回到原函数。投机提交的请求数与商品组数不能一一对应。
+- `prediction_rate` 为评分时确认匹配的预测位置占比。轻量路径要求预测和实际请求都成功取得同一张有效票据，槽位竞争也可能造成未命中。`acc_stops`、`time_stops`、`reopen` 分别为因匹配率低、及时率低而关闭和重新打开的次数。两项同时不满足时归入匹配率低。`probes` 表示已转到 CPU 后再次试探 GPU 的次数。
+- `selected_timely` 只统计进入批处理的读取。`timely` 和 `first_timely` 把原生 CPU 直算读取也计入分母，避免缩小覆盖范围造成虚假改善。`full_ready` 进一步排除价格副本。不把 CPU 直算算作设备命中。
+- `gather_us` 累计实际订单入口的分流、快照、入队和训练。`snapshot_us`、`enqueue_us` 是它的子区间。`predict_us` 记录实际订单生成前的预测工作。`dispatch_us` 记录后台线程取得非空批次、打包和提交调用的耗时，与 `device_us` 有重叠。所有计时均为线程累计值，只能逐项比较。
+
 ### AI 同步后处理、修正值与写入端观察
 
 两种测试包独立构建。每次安装前保存旧 dist 并按贡献指南卸载。游戏进程均使用隔离副本、无 Mod 设置、自选档和相同显存采样。普通启动不启用新实验。
