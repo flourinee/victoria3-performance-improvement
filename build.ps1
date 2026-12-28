@@ -1,6 +1,6 @@
 param([switch]$TaskTiming, [string]$Toolchain = $env:V3_TOOLCHAIN,
       [switch]$QueueRuns, [switch]$QueueRanges, [switch]$LiveMarket,
-      [switch]$PostStudy, [switch]$ProducerWindow)
+      [switch]$PostStudy, [switch]$ProducerWindow, [switch]$ScopeStudy)
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
 if (-not $Toolchain -and (Test-Path -LiteralPath '.local\toolchain.txt')) {
@@ -34,6 +34,15 @@ foreach ($source in 'buffer', 'hook', 'trampoline', 'hde\hde64') {
 $traceFlags = @()
 $traceSource = @()
 $postFlags = @()
+if ($ScopeStudy) {
+    if ($TaskTiming -or $QueueRuns -or $QueueRanges -or $LiveMarket -or $PostStudy -or $ProducerWindow) {
+        throw 'Build ScopeStudy separately'
+    }
+    $postFlags = @('-DV3_SCOPE_STUDY','native/diag/scope_study.cpp')
+    Build-Target native/diag/scope_study_test.cpp -o .local/scope_study_test.exe
+    & .local\scope_study_test.exe
+    if ($LASTEXITCODE) { throw 'Scope study checks failed' }
+}
 if ($ProducerWindow) {
     if ($TaskTiming -or $QueueRuns -or $QueueRanges -or $LiveMarket -or $PostStudy) {
         throw 'Build ProducerWindow separately'

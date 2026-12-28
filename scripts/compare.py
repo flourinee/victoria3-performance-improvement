@@ -18,6 +18,9 @@ def valid_hash(value):
 
 
 def conditions(meta):
+    if (meta.get('scope_study') == 4 or 'scope_details' in meta or
+            str(meta.get('study_counters','')).startswith('[scope_study] mode=4 ')):
+        raise ValueError('Scope diagnostics are not performance evidence')
     if meta.get('producer_window') or str(meta.get('study_counters','')).startswith('[producer_window]'):
         raise ValueError('Producer diagnostics are not performance evidence')
     if str(meta.get('live_market', '')).endswith('verify'):

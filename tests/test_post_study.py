@@ -47,3 +47,35 @@ class ProbeTests(unittest.TestCase):
             benchmark.replay('tuned',post_study=2)
         with self.assertRaises(ValueError):
             benchmark.replay('base',save=Path('unused.v3'),producer_window='values')
+
+    def test_scope_trace(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d)/'v3perf_error.log'
+            snap = benchmark.session_log_snapshot([p])
+            lines = ['=====', 'pid=37', 'stage=runtime', 'reason=session_exit',
+                     '[scope_study] mode=4 direct=17 group_hits=3 incorrect=0']
+            meta = dict(scope_study=4)
+            p.write_text('\n'.join(lines))
+            with self.assertRaisesRegex(ValueError, 'Incomplete'):
+                benchmark.study_evidence(snap,37,meta)
+            for name in ('ai','marks','dispatch','score','kind1','country','markets','states'):
+                lines.append(f'[scope_{name}] n=11')
+            p.write_text('\n'.join(lines))
+            self.assertIn('direct=17',benchmark.study_evidence(snap,37,meta))
+            self.assertEqual(meta['scope_details']['country']['n'],'11')
+            with self.assertRaisesRegex(ValueError,'diagnostics'):
+                compare.conditions(meta)
+            with self.assertRaisesRegex(ValueError,'diagnostics'):
+                compare.conditions(dict(study_counters=lines[4]))
+
+    @patch('v3.psutil.Popen')
+    @patch('v3.check_game')
+    def test_scope_launch(self, _, start):
+        args = dict(test_args=['-handsoff'],trace=Path('engine.csv'))
+        for n in range(5):
+            v3.launch(v3.EXE,**args,scope_study=n)
+            self.assertEqual(start.call_args.kwargs['env']['V3PERF_SCOPE_STUDY'],str(n))
+        for opts in [dict(scope_study=True),dict(scope_study=5),dict(scope_study=0,post_study=0),
+                     dict(scope_study=1,live_market='full-gpu'),dict(scope_study=2,tuned=False)]:
+            with self.assertRaises(ValueError):
+                v3.launch(v3.EXE,**args,**opts)

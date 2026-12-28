@@ -67,6 +67,10 @@ def enabled_run(folder, kind, builds):
         raise ValueError("Require a rendered, enabled, no-Mod run with worker evidence")
     stats.update(window_times(folder, stats))
     stats['backend'] = live_stats.inspect(folder, meta)
+    if 'scope_study' in meta:
+        if not meta.get('study_counters', '').startswith(f"[scope_study] mode={meta['scope_study']} "):
+            raise ValueError('Wrong scope experiment counters')
+        stats['backend']['scope_study'] = meta['scope_study']
     if 'post_study' in meta:
         stats['backend']['post_study'] = meta['post_study']
     if meta.get('vram_stats'):
@@ -126,7 +130,7 @@ def series(folders, builds, order="abba", backend_pair=None):
             kind = prefix+('cpu' if kind == 'main' else 'gpu')
             if live.get('backend') != kind:
                 raise ValueError('Expected CPU and GPU on the same candidate build')
-        backend = (live.get('backend'), live.get('device'), live.get('pop_jobs', 0), live.get('post_study'))
+        backend = (live.get('backend'), live.get('device'), live.get('pop_jobs', 0), live.get('post_study'), live.get('scope_study'))
         if backends.setdefault(kind, backend) != backend:
             raise ValueError('Changing backend within series')
         # Reject accidental re-use even if an archive was copied to another directory.

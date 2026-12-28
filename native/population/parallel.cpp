@@ -8,6 +8,9 @@
 #ifdef V3_POST_STUDY
 #include "../ai/post_study.hpp"
 #endif
+#ifdef V3_SCOPE_STUDY
+#include "../diag/scope_study.hpp"
+#endif
 #include "growth.hpp"
 #include "../scheduling/features.hpp"
 
@@ -69,6 +72,12 @@ void WINAPI dispatch_prices(const Desc* d, const void* job, uintptr_t a, uintptr
     if (!price_job(price_base, ret, d, job, source, market) ||
         __atomic_load_n(reinterpret_cast<const unsigned char*>(price_base + 0x5c9d578),
                         __ATOMIC_ACQUIRE)) return prices(d, job, a, b, source);
+#ifdef V3_SCOPE_STUDY
+    scope_study::begin_prices(market, d->end-d->begin);
+    struct Finish {
+        ~Finish() { scope_study::end_prices(market); }
+    } finish;
+#endif
     if constexpr (!market) price_runs.fetch_add(1, std::memory_order_relaxed);
     const int grain = country_grain(*d, market);
     if (grain == d->grain) return prices(d, job, a, b, source);

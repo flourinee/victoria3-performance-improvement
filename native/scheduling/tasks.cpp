@@ -131,6 +131,9 @@ void snapshot_experiment() noexcept;
 bool prepare(unsigned char*, bool);
 void stats(unsigned long long*);
 }
+#ifdef V3_SCOPE_STUDY
+#include "../diag/scope_study.hpp"
+#endif
 #ifdef V3_PRODUCER_WINDOW
 #include "../cuda/producer_window.hpp"
 #endif
@@ -383,6 +386,10 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
         failed_module = "prepare_pop_set_fast";
     if (!failed_module && !v3::queue_eval_fast::prepare(image, (mode & feature::queue_eval_fast) != 0))
         failed_module = "prepare_queue_eval_fast";
+#ifdef V3_SCOPE_STUDY
+    if (!failed_module && !v3::scope_study::prepare(image, player && record))
+        failed_module = "prepare_scope_study";
+#endif
 #ifdef V3_PRODUCER_WINDOW
     if (!failed_module && !v3::producer_window::prepare(image, player && record))
         failed_module = "prepare_producer_window";
@@ -577,6 +584,9 @@ extern "C" __declspec(dllexport) size_t WINAPI V3FormatDiagSummary(char* buf, si
 #endif
 #ifdef V3_PRODUCER_WINDOW
     n += v3::producer_window::summary(buf + n, cap - n);
+#endif
+#ifdef V3_SCOPE_STUDY
+    n += v3::scope_study::summary(buf + n, cap - n);
 #endif
     n += v3::mp_gui_diag::format_summary(buf + n, cap - n, reset_window != FALSE);
 #ifdef V3_PROFILE

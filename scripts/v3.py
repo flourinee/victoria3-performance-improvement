@@ -39,8 +39,12 @@ def check_game(exe):
 
 
 def launch(exe, *, tuned=True, test_args=(), trace=None, visible=False, cuda_capture=False,
-           live_market=None, market_device=0, pop_jobs=0, post_study=None, producer_window=None):
-    if post_study is not None or producer_window is not None:
+           live_market=None, market_device=0, pop_jobs=0, post_study=None, producer_window=None, scope_study=None):
+    if scope_study is not None:
+        if (type(scope_study) is not int or scope_study not in range(5) or
+                post_study is not None or producer_window is not None):
+            raise ValueError('Invalid scope study mode')
+    if post_study is not None or producer_window is not None or scope_study is not None:
         if (not tuned or not test_args or not trace or cuda_capture or live_market or
                 (post_study is not None and producer_window is not None) or
                 (post_study is not None and (type(post_study) is not int or post_study not in range(4))) or
@@ -59,6 +63,7 @@ def launch(exe, *, tuned=True, test_args=(), trace=None, visible=False, cuda_cap
     cmd = [str(exe), *test_args]
     env = os.environ.copy()
     env.pop('V3PERF_POP_JOBS', None)
+    env.pop('V3PERF_SCOPE_STUDY', None)
     env.pop('V3PERF_POST_STUDY', None)
     env.pop('V3PERF_PRODUCER_WINDOW', None)
     if test_args:
@@ -81,6 +86,8 @@ def launch(exe, *, tuned=True, test_args=(), trace=None, visible=False, cuda_cap
         env['TMP'] = env['TEMP'] = str(LOCAL)
         if tuned and trace:
             env['V3PERF_TEST_TRACE'] = str(trace)
+            if scope_study is not None:
+                env['V3PERF_SCOPE_STUDY'] = str(scope_study)
             if post_study is not None:
                 env['V3PERF_POST_STUDY'] = str(post_study)
             if producer_window is not None:

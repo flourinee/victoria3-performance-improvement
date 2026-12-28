@@ -403,8 +403,12 @@ def prepare_custom(save, user_dir, folder):
 def replay(profile, navy_copy=False, *, vulkan=False, late=False, war=None, year=None,
            game_dir=None, save=None, user_dir=None, visible=False, cuda_capture=False,
            live_market=None, market_device=0, vram_stats=False, min_free_vram_mib=6144,
-           pop_jobs=0, post_study=None, producer_window=None):
-    if post_study is not None or producer_window is not None:
+           pop_jobs=0, post_study=None, producer_window=None, scope_study=None):
+    if scope_study is not None:
+        if (type(scope_study) is not int or scope_study not in range(5) or
+                post_study is not None or producer_window is not None):
+            raise ValueError('Invalid scope study mode')
+    if post_study is not None or producer_window is not None or scope_study is not None:
         if (profile != 'tuned' or save is None or cuda_capture or live_market or
                 (post_study is not None and producer_window is not None)):
             raise ValueError('Study requires a separate tuned custom-save run')
@@ -443,6 +447,8 @@ def replay(profile, navy_copy=False, *, vulkan=False, late=False, war=None, year
         meta['mods_sha256'] = mod_digest(content)
     if cuda_capture:
         meta['cuda_capture'] = True
+    if scope_study is not None:
+        meta['scope_study'] = scope_study
     if post_study is not None:
         meta['post_study'] = post_study
     if producer_window is not None:
@@ -536,7 +542,9 @@ def session_evidence(snapshot, pid):
 
 
 def study_evidence(snapshot, pid, meta):
-    if 'post_study' in meta:
+    if 'scope_study' in meta:
+        prefix = f"[scope_study] mode={meta['scope_study']} "
+    elif 'post_study' in meta:
         prefix = f"[post_study] mask={meta['post_study']} "
     else:
         prefix = f"[producer_window] values={int(meta['producer_window']=='values')} "
@@ -544,6 +552,19 @@ def study_evidence(snapshot, pid, meta):
             for s in lines if s.startswith(prefix)]
     if len(rows) != 1:
         raise ValueError('Missing matching study counters from the selected build')
+    if meta.get('scope_study') == 4:
+        details = {}
+        for lines in runtime_records(snapshot, pid):
+            if 'reason=session_exit' not in lines or rows[0] not in lines:
+                continue
+            for line in lines:
+                if line.startswith('[scope_') and not line.startswith(prefix):
+                    label, *fields = line.split()
+                    details[label[7:-1]] = dict(x.split('=',1) for x in fields)
+        need = {'ai','marks','dispatch','score','kind1','country','states','markets'}
+        if not need <= details.keys():
+            raise ValueError('Incomplete scope audit')
+        meta['scope_details'] = details
     return rows[0]
 
 
@@ -575,7 +596,7 @@ def run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing):
                       visible=meta['visible'], cuda_capture=meta.get('cuda_capture', False),
                       live_market=meta.get('live_market'), market_device=meta.get('market_device', 0),
                       pop_jobs=meta.get('pop_jobs', 0), post_study=meta.get('post_study'),
-                      producer_window=meta.get('producer_window'))
+                      producer_window=meta.get('producer_window'), scope_study=meta.get('scope_study'))
         meta.update(pid=game.pid, exit_code=None, error_log_sha256=[])
         print(folder, game.pid, flush=True)
         command = game.cmdline()
@@ -620,7 +641,7 @@ def run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing):
             raise RuntimeError('游戏没有生成原生调度记录')
         if meta.get('cuda_capture') and not (folder / 'engine.csv.market').is_file():
             raise RuntimeError('未生成市场样本，请核对 -TaskTiming 构建及输出路径')
-        if 'post_study' in meta or 'producer_window' in meta:
+        if 'post_study' in meta or 'producer_window' in meta or 'scope_study' in meta:
             meta['study_counters'] = study_evidence(snapshot, game.pid, meta)
         # Only seal a successful run once all post-run checks have passed.
         record_exit(folder, meta, history, exit_code)
@@ -665,6 +686,8 @@ if __name__ == '__main__':
     parser.add_argument('profile', choices=['base', 'tuned'])
     parser.add_argument('--navy-copy', action='store_true')
     study = parser.add_mutually_exclusive_group()
+    study.add_argument('--scope-study', type=int, choices=range(5),
+                       help='仅 -ScopeStudy。0 对照，1 修正值，2 AI，3 合开，4 只做诊断')
     study.add_argument('--post-study', type=int, choices=range(4),
                        help='仅 -PostStudy。0 对照，1 AI 空桶，2 修正值分块，3 同时开启')
     study.add_argument('--producer-window', choices=['clock','values'],
