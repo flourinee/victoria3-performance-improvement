@@ -68,6 +68,16 @@ extern "C" __global__ void project_market_orders(const mp::Packet* p,const mp::B
 }
 
 #ifdef V3_ORDERED_BATCH
+#include "upstream.hpp"
+namespace up=v3::upstream;
+extern "C" __global__ void upstream_basis(const up::Packet* p,up::First* basis) {
+    const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i<p->s.keys*p->s.cols)basis[i]=up::first(*p,i);
+}
+extern "C" __global__ void upstream_compute(const up::Packet* p,const up::First* basis,up::Output* out) {
+    const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i<p->s.jobs())up::calculate(*p,basis,*out,i);
+}
 #include "ordered_values.hpp"
 namespace ordered=v3::cuda_market::ordered;
 extern "C" __global__ void score_orders(const ordered::Header* input,ordered::Answer* output,unsigned count) {

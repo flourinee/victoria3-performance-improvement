@@ -402,6 +402,8 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
         failed_module = "prepare_post_study";
 #endif
 #ifdef V3_ORDERED_BATCH
+    if (!failed_module && !v3::upstream::prepare(image,player && record))
+        failed_module = "prepare_upstream";
     if (!failed_module && !v3::cuda_market::ordered::prepare(image,player && record))
         failed_module = "prepare_ordered_batch";
 #endif
@@ -439,6 +441,7 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
     active_extensions.store(extensions, std::memory_order_release);
     v3::migration::activate_lookup();
 #ifdef V3_ORDERED_BATCH
+    v3::upstream::start();
     v3::cuda_market::ordered::start();
 #endif
 #ifdef V3_LIVE_MARKET
@@ -493,6 +496,7 @@ extern "C" __declspec(dllexport) void WINAPI V3ExtraStats(unsigned long long* ou
     v3::cuda_market::live::report();
 #endif
 #ifdef V3_ORDERED_BATCH
+    v3::upstream::report();
     v3::cuda_market::ordered::report();
 #endif
     v3::supply_astar_fast::stats(out + 30);

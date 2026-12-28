@@ -11,6 +11,7 @@ from benchmark_errors import read_errors
 from benchmark_install import LEGACY_NOTICE, MODULES
 from benchmark_save import read_date
 from ordered_stats import ordered_evidence, ordered_window
+import upstream_stats
 from v3 import ALLOCATOR, EXE_HASH, TASK_MODE, digest
 
 
@@ -19,6 +20,8 @@ def valid_hash(value):
 
 
 def conditions(meta):
+    if meta.get('upstream') == 'verify':
+        raise ValueError('Upstream verification is not performance evidence')
     if 'ordered_batch' in meta or 'ordered_counters' in meta:
         ordered_evidence(meta)
     if (meta.get('scope_study') == 4 or 'scope_details' in meta or
@@ -355,6 +358,8 @@ def custom_mods(folder, debug):
 def inspect_run(folder, meta=None):
     if meta is None:
         meta = json.loads((folder / 'run.json').read_text())
+    if upstream_stats.evidence(folder, meta) != meta.get('upstream_metrics'):
+        raise ValueError('Upstream sample results changed')
     if 'ordered_depth' in meta or 'ordered_streams' in meta or (folder/'engine.csv.ordered').exists():
         if 'ordered_depth' not in meta or 'ordered_streams' not in meta or 'ordered_batch' not in meta:
             raise ValueError('Undeclared ordered experiment')

@@ -79,7 +79,12 @@ if ($OrderedBatch) {
     Build-Target -I.local -isystem "$env:CUDA_PATH/include" -I "$mh\include" native/cuda/ordered_cache_test.cpp .local/buffer.o .local/hook.o .local/trampoline.o .local/hde64.o -o .local/ordered_cache_test.exe
     & .local\ordered_cache_test.exe
     if ($LASTEXITCODE) { throw 'Ordered cache checks failed' }
-    $liveFlags = @('-DV3_ORDERED_BATCH', '.local/ordered_runtime.o')
+    Build-Target native/cuda/upstream_test.cpp -o .local/upstream_test.exe
+    & .local\upstream_test.exe
+    if ($LASTEXITCODE) { throw 'Upstream arithmetic checks failed' }
+    Build-Target -I.local -isystem "$env:CUDA_PATH/include" -DV3_DRIVER_TEST native/cuda/upstream_test.cpp -o .local/upstream_driver_test.exe
+    Build-Target -I.local -isystem "$env:CUDA_PATH/include" -I "$mh\include" -c native/cuda/upstream_runtime.cpp -o .local/upstream_runtime.o
+    $liveFlags = @('-DV3_ORDERED_BATCH', '.local/ordered_runtime.o', '.local/upstream_runtime.o','native/cuda/upstream_bridge.S')
 }
 if ($LiveMarket) {
     if ($TaskTiming -or $QueueRanges -or $QueueRuns) { throw "Build LiveMarket in isolation" }

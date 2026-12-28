@@ -18,6 +18,7 @@ import time
 import psutil
 
 import live_stats
+import upstream_stats
 from ordered_stats import ordered_evidence, ordered_window
 import vram
 from benchmark_errors import ErrorHistory
@@ -406,7 +407,12 @@ def replay(profile, navy_copy=False, *, vulkan=False, late=False, war=None, year
            game_dir=None, save=None, user_dir=None, visible=False, cuda_capture=False,
            live_market=None, market_device=0, vram_stats=False, min_free_vram_mib=6144,
            pop_jobs=0, post_study=None, producer_window=None, scope_study=None, ordered_batch=None,
-           ordered_depth=0, ordered_streams=3, ordered_pipeline='plain'):
+           ordered_depth=0, ordered_streams=3, ordered_pipeline='plain', upstream=None, upstream_mask=63):
+    upstream_stats.validate(upstream, upstream_mask, profile == 'tuned' and save is not None and
+                            not (cuda_capture or live_market or pop_jobs) and
+                            all(x is None for x in (post_study, producer_window, scope_study)))
+    if upstream is not None:
+        vram_stats = True
     validate_ordered(ordered_batch, profile == 'tuned' and save is not None, cuda_capture, live_market,
                      market_device, pop_jobs, post_study, producer_window, scope_study,
                      depth=ordered_depth, streams=ordered_streams, pipeline=ordered_pipeline)
@@ -455,6 +461,8 @@ def replay(profile, navy_copy=False, *, vulkan=False, late=False, war=None, year
         meta['mods_sha256'] = mod_digest(content)
     if cuda_capture:
         meta['cuda_capture'] = True
+    if upstream is not None:
+        meta.update(upstream=upstream, upstream_mask=upstream_mask)
     if ordered_batch is not None:
         meta.update(ordered_batch=ordered_batch, ordered_depth=ordered_depth, ordered_streams=ordered_streams,
                     ordered_pipeline=ordered_pipeline, ordered_routing=1)
@@ -638,7 +646,8 @@ def run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing):
                       producer_window=meta.get('producer_window'), scope_study=meta.get('scope_study'),
                       ordered_batch=meta.get('ordered_batch'), ordered_depth=meta.get('ordered_depth', 0),
                       ordered_streams=meta.get('ordered_streams', 3),
-                      ordered_pipeline=meta.get('ordered_pipeline', 'plain'))
+                      ordered_pipeline=meta.get('ordered_pipeline', 'plain'),
+                      upstream=meta.get('upstream'), upstream_mask=meta.get('upstream_mask', 63))
         meta.update(pid=game.pid, exit_code=None, error_log_sha256=[])
         print(folder, game.pid, flush=True)
         command = game.cmdline()
@@ -693,6 +702,8 @@ def run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing):
             meta['ordered_counters'] = rows[0]
             ordered_evidence(meta, allow_shadow=True)
             meta['ordered_window'] = ordered_window(folder, meta)
+        if 'upstream' in meta:
+            meta['upstream_metrics'] = upstream_stats.evidence(folder, meta)
         # Only seal a successful run once all post-run checks have passed.
         record_exit(folder, meta, history, exit_code)
     except BaseException as error:
@@ -736,6 +747,9 @@ if __name__ == '__main__':
     parser.add_argument('profile', choices=['base', 'tuned'])
     parser.add_argument('--navy-copy', action='store_true')
     study = parser.add_mutually_exclusive_group()
+    parser.add_argument('--upstream', choices=upstream_stats.MODES, help='仅 -OrderedBatch，选择上游实验后端')
+    parser.add_argument('--upstream-mask', type=int, default=63,
+                        help='市场 1、海军 2、人口统计 4、世界市场 8、增长 16、消费修正 32')
     parser.add_argument('--ordered-pipeline', choices=PIPELINES, default='plain',
                         help='基础量常驻、混合估价、轻量预测、固定大小或自适应 CPU/GPU 分流')
     parser.add_argument('--ordered-depth', type=int, choices=DEPTHS, default=0,
