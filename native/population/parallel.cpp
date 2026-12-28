@@ -5,6 +5,9 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#ifdef V3_POST_STUDY
+#include "../ai/post_study.hpp"
+#endif
 #include "growth.hpp"
 #include "../scheduling/features.hpp"
 
@@ -82,7 +85,11 @@ void WINAPI dispatch_modifiers(const Desc* d, const void* job, uintptr_t a, uint
                         __ATOMIC_ACQUIRE))
         return modifiers(d, job, a, b, source);
     modifier_runs.fetch_add(1, std::memory_order_relaxed);
+#ifdef V3_POST_STUDY
+    const auto grain = modifier_grain(*d, (post_study::enabled & post_study::modifiers) != 0);
+#else
     const auto grain = modifier_grain(*d);
+#endif
     if (grain == d->grain) return modifiers(d, job, a, b, source);
     auto copy = *d;
     copy.grain = scheduled_grain(*d, grain, 8);

@@ -26,9 +26,9 @@ constexpr int new_grain(const Desc& d) noexcept {
 
 // ModifierNodeManager limits this dispatch to 1,024 dirty nodes per parent
 // batch. Keep the original job count and let workers claim smaller ranges.
-constexpr int modifier_grain(const Desc& d) noexcept {
+constexpr int modifier_grain(const Desc& d, bool fine = false) noexcept {
     if (!d.scheduler || d.tag != 1 || d.begin != 0 || d.end <= 0 || d.end > 1024 ||
-        d.workers <= 1 || d.mode != 1 || d.grain < 16 ||
+        d.workers <= 1 || d.mode != 1 || d.grain < (fine ? 4 : 16) ||
         d.grain != d.end / d.workers / 3) return d.grain;
     return d.grain / 2;
 }

@@ -1,5 +1,5 @@
 param([switch]$TaskTiming, [string]$Toolchain = $env:V3_TOOLCHAIN,
-      [switch]$QueueRuns, [switch]$QueueRanges, [switch]$LiveMarket)
+      [switch]$PostStudy, [switch]$QueueRuns, [switch]$QueueRanges, [switch]$LiveMarket)
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
 if (-not $Toolchain -and (Test-Path -LiteralPath '.local\toolchain.txt')) {
@@ -32,6 +32,14 @@ foreach ($source in 'buffer', 'hook', 'trampoline', 'hde\hde64') {
 }
 $traceFlags = @()
 $traceSource = @()
+$postFlags = @()
+if ($PostStudy) {
+    if ($TaskTiming -or $QueueRuns -or $QueueRanges -or $LiveMarket) { throw 'Build PostStudy separately' }
+    $postFlags = @('-DV3_POST_STUDY','native/ai/post_study.cpp')
+    Build-Target native/ai/post_study_test.cpp -o .local/post_study_test.exe
+    & .local\post_study_test.exe
+    if ($LASTEXITCODE) { throw 'Post-study gate failed' }
+}
 $liveFlags = @()
 if ($LiveMarket) {
     if ($TaskTiming -or $QueueRanges -or $QueueRuns) { throw "Build LiveMarket in isolation" }
@@ -105,7 +113,7 @@ if ($LASTEXITCODE -ne 0) { throw "Auto resync test failed" }
 Build-Target native/scheduling/session_reset_test.cpp native/scheduling/session_reset.cpp @traceFlags -I "$mh\include" -o .local/session_reset_test.exe
 & .local\session_reset_test.exe
 if ($LASTEXITCODE -ne 0) { throw "Session reset test failed" }
-Build-Target -shared native/scheduling/tasks.cpp native/scheduling/session_reset.cpp native/scheduling/pace.cpp native/diag/mp_gui_diag.cpp native/map/diorama_opt.cpp native/map/marker_diff.cpp native/gui/military_cache.cpp native/gui/gui_update_fast.cpp native/population/parallel.cpp native/population/migration.cpp native/population/migration_commit.cpp native/population/cnpm_fast.cpp native/population/pop_fast.cpp native/population/pop_set_fast.cpp native/economy/state_trades_fast.cpp native/economy/market_delta_fast.cpp native/economy/queue_eval_fast.cpp native/memory/save_capacity.cpp native/ai/fast_paths.cpp native/ai/astar_fast.cpp native/ai/supply_astar_fast.cpp native/ai/ship_queue_batch_fast.cpp native/memory/join_deflate.cpp @traceFlags @queueFlags @liveFlags @traceSource -I "$mh\include" .local/memory.a .local/buffer.o .local/hook.o .local/trampoline.o .local/hde64.o -luser32 '-Wl,--out-implib,.local/tasks.a' -o "$out\V3TaskQueue.dll"
+Build-Target -shared native/scheduling/tasks.cpp native/scheduling/session_reset.cpp native/scheduling/pace.cpp native/diag/mp_gui_diag.cpp native/map/diorama_opt.cpp native/map/marker_diff.cpp native/gui/military_cache.cpp native/gui/gui_update_fast.cpp native/population/parallel.cpp native/population/migration.cpp native/population/migration_commit.cpp native/population/cnpm_fast.cpp native/population/pop_fast.cpp native/population/pop_set_fast.cpp native/economy/state_trades_fast.cpp native/economy/market_delta_fast.cpp native/economy/queue_eval_fast.cpp native/memory/save_capacity.cpp native/ai/fast_paths.cpp native/ai/astar_fast.cpp native/ai/supply_astar_fast.cpp native/ai/ship_queue_batch_fast.cpp native/memory/join_deflate.cpp @traceFlags @queueFlags @liveFlags @postFlags @traceSource -I "$mh\include" .local/memory.a .local/buffer.o .local/hook.o .local/trampoline.o .local/hde64.o -luser32 '-Wl,--out-implib,.local/tasks.a' -o "$out\V3TaskQueue.dll"
 # Keep both notices in the launcher, including on an incremental rebuild.
 & "$toolchain\windres.exe" -I . -i native/licenses.rc -O coff -o .local/licenses.o
 if ($LASTEXITCODE -ne 0) { throw "License resource compilation failed" }

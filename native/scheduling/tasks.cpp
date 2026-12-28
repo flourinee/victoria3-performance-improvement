@@ -131,6 +131,9 @@ void snapshot_experiment() noexcept;
 bool prepare(unsigned char*, bool);
 void stats(unsigned long long*);
 }
+#ifdef V3_POST_STUDY
+#include "../ai/post_study.hpp"
+#endif
 #include "../ai/mp_unlock.hpp"
 #include "../memory/join_deflate.hpp"
 #include "../ai/ship_queue_batch_fast.hpp"
@@ -377,6 +380,10 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
         failed_module = "prepare_pop_set_fast";
     if (!failed_module && !v3::queue_eval_fast::prepare(image, (mode & feature::queue_eval_fast) != 0))
         failed_module = "prepare_queue_eval_fast";
+#ifdef V3_POST_STUDY
+    if (!failed_module && !v3::post_study::prepare(image, player && record))
+        failed_module = "prepare_post_study";
+#endif
     if (!failed_module && policy &&
         (hook_st = MH_CreateHook(entry, reinterpret_cast<void*>(notify_batch),
                                  reinterpret_cast<void**>(&original))) != MH_OK)
@@ -557,6 +564,9 @@ extern "C" __declspec(dllexport) size_t WINAPI V3FormatDiagSummary(char* buf, si
         }
         n += static_cast<size_t>(wrote);
     }
+#endif
+#ifdef V3_POST_STUDY
+    n += v3::post_study::summary(buf + n, cap - n);
 #endif
     n += v3::mp_gui_diag::format_summary(buf + n, cap - n, reset_window != FALSE);
 #ifdef V3_PROFILE

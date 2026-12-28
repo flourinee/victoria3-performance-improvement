@@ -26,6 +26,7 @@ static void test_grains() {
             const int markets = country_grain(d, true);
             assert(markets == (w > 1 && old >= 2 ? 1 : old));
             assert(std::min(w, (n + old - 1) / old) == std::min(w, (n + markets - 1) / markets));
+            assert(modifier_grain(d,true) == (w>1 && n<=1024 && old>=4 ? old/2 : old));
             const int nodes = modifier_grain(d);
             assert(nodes == (w > 1 && n <= 1024 && old >= 16 ? old / 2 : old));
             assert(std::min(w, (n + old - 1) / old) == std::min(w, (n + nodes - 1) / nodes));
@@ -54,7 +55,7 @@ static void test_grains() {
                           Desc{&scheduler, 1, 0, 9600, 4, 780, 1},
                           Desc{&scheduler, 1, 0, 9600, 4, 800, 3}}) {
         assert(new_grain(d) == d.grain);
-        assert(modifier_grain(d) == d.grain);
+        assert(modifier_grain(d) == d.grain && modifier_grain(d,true) == d.grain);
         assert(country_grain(d) == d.grain);
         assert(country_grain(d, true) == d.grain);
         assert(refined_grain(d, country_grain(d), 1) == d.grain);
