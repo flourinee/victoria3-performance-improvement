@@ -18,6 +18,7 @@ import time
 import psutil
 
 import live_stats
+import action_batch
 import upstream_stats
 from ordered_stats import ordered_evidence, ordered_window
 import vram
@@ -407,7 +408,12 @@ def replay(profile, navy_copy=False, *, vulkan=False, late=False, war=None, year
            game_dir=None, save=None, user_dir=None, visible=False, cuda_capture=False,
            live_market=None, market_device=0, vram_stats=False, min_free_vram_mib=6144,
            pop_jobs=0, post_study=None, producer_window=None, scope_study=None, ordered_batch=None,
-           ordered_depth=0, ordered_streams=3, ordered_pipeline='plain', upstream=None, upstream_mask=63):
+           ordered_depth=0, ordered_streams=3, ordered_pipeline='plain', upstream=None, upstream_mask=63,
+           ai_schedule=None):
+    if ai_schedule is not None and (profile != 'tuned' or save is None or ai_schedule not in action_batch.MODES
+                                    or cuda_capture or live_market or pop_jobs or post_study is not None
+                                    or producer_window is not None or scope_study is not None):
+        raise ValueError('AI schedule requires an explicit tuned custom-save run')
     upstream_stats.validate(upstream, upstream_mask, profile == 'tuned' and save is not None and
                             not (cuda_capture or live_market or pop_jobs) and
                             all(x is None for x in (post_study, producer_window, scope_study)))
@@ -461,6 +467,10 @@ def replay(profile, navy_copy=False, *, vulkan=False, late=False, war=None, year
         meta['mods_sha256'] = mod_digest(content)
     if cuda_capture:
         meta['cuda_capture'] = True
+    if ai_schedule:
+        if action_batch.MODES[ai_schedule] & action_batch.REGION:
+            action_batch.check_scripts(exe, content)
+        meta['ai_schedule'] = ai_schedule
     if upstream is not None:
         meta.update(upstream=upstream, upstream_mask=upstream_mask)
     if ordered_batch is not None:
@@ -647,7 +657,8 @@ def run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing):
                       ordered_batch=meta.get('ordered_batch'), ordered_depth=meta.get('ordered_depth', 0),
                       ordered_streams=meta.get('ordered_streams', 3),
                       ordered_pipeline=meta.get('ordered_pipeline', 'plain'),
-                      upstream=meta.get('upstream'), upstream_mask=meta.get('upstream_mask', 63))
+                      upstream=meta.get('upstream'), upstream_mask=meta.get('upstream_mask', 63),
+                      ai_schedule=meta.get('ai_schedule'))
         meta.update(pid=game.pid, exit_code=None, error_log_sha256=[])
         print(folder, game.pid, flush=True)
         command = game.cmdline()
@@ -704,6 +715,11 @@ def run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing):
             meta['ordered_window'] = ordered_window(folder, meta)
         if 'upstream' in meta:
             meta['upstream_metrics'] = upstream_stats.evidence(folder, meta)
+        if 'ai_schedule' in meta:
+            if action_batch.MODES[meta['ai_schedule']] & action_batch.REGION:
+                action_batch.check_scripts(exe, content)
+            meta['action_counters'] = action_batch.evidence(
+                runtime_records(snapshot, game.pid), meta['ai_schedule'])
         # Only seal a successful run once all post-run checks have passed.
         record_exit(folder, meta, history, exit_code)
     except BaseException as error:
@@ -747,6 +763,8 @@ if __name__ == '__main__':
     parser.add_argument('profile', choices=['base', 'tuned'])
     parser.add_argument('--navy-copy', action='store_true')
     study = parser.add_mutually_exclusive_group()
+    parser.add_argument('--ai-schedule', choices=action_batch.MODES,
+                        help='仅 -AiSchedule 单机实验包，可搭配上游数值实验')
     parser.add_argument('--upstream', choices=upstream_stats.MODES, help='仅 -OrderedBatch，选择上游实验后端')
     parser.add_argument('--upstream-mask', type=int, default=63,
                         help='市场 1、海军 2、人口统计 4、世界市场 8、增长 16、消费修正 32')

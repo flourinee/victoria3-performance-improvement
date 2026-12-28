@@ -12,6 +12,7 @@ from benchmark_install import LEGACY_NOTICE, MODULES
 from benchmark_save import read_date
 from ordered_stats import ordered_evidence, ordered_window
 import upstream_stats
+import action_batch
 from v3 import ALLOCATOR, EXE_HASH, TASK_MODE, digest
 
 
@@ -20,6 +21,12 @@ def valid_hash(value):
 
 
 def conditions(meta):
+    if 'ai_schedule' in meta or 'action_counters' in meta:
+        if (meta.get('profile') != 'tuned' or meta.get('custom_save') is not True
+                or not isinstance(meta.get('ai_schedule'), str)
+                or action_batch.MODES.get(meta['ai_schedule'], 0) & action_batch.VERIFY):
+            raise ValueError('Diagnostic run is ineligible for speed comparisons')
+        action_batch.validate(meta.get('action_counters'), meta.get('ai_schedule'))
     if meta.get('upstream') == 'verify':
         raise ValueError('Upstream verification is not performance evidence')
     if 'ordered_batch' in meta or 'ordered_counters' in meta:

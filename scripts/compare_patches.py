@@ -90,6 +90,11 @@ def enabled_run(folder, kind, builds):
         if not meta.get('study_counters', '').startswith(f"[scope_study] mode={meta['scope_study']} "):
             raise ValueError('Wrong scope experiment counters')
         stats['backend']['scope_study'] = meta['scope_study']
+    if 'upstream' in meta:
+        stats['backend'].update(upstream=meta['upstream'], upstream_mask=meta['upstream_mask'])
+        stats['upstream_metrics'] = meta['upstream_metrics']
+    if 'ai_schedule' in meta:
+        stats['backend']['ai_schedule'] = meta['ai_schedule']
     if 'post_study' in meta:
         stats['backend']['post_study'] = meta['post_study']
     if meta.get('vram_stats'):
@@ -149,6 +154,8 @@ def series(folders, builds, order="abba", backend_pair=None):
         inputs, stats, errors = enabled_run(folder, 'candidate' if backend_pair else kind, builds)
         live = stats['backend']
         if backend_pair:
+            if 'upstream' in live or 'ai_schedule' in live:
+                raise ValueError('Additional task paths in isolated comparison')
             kind = BACKEND_PAIRS[backend_pair][int(kind == 'candidate')]
             ordered = backend_pair in ('ordered', 'ordered-cpu')
             if live.get('ordered_batch' if ordered else 'backend') != kind:
@@ -165,7 +172,8 @@ def series(folders, builds, order="abba", backend_pair=None):
                     raise ValueError('Pipeline comparison requires one device and market-only runs')
         backend = (live.get('backend'), live.get('device'), live.get('pop_jobs', 0),
                    live.get('post_study'), live.get('scope_study'), live.get('ordered_batch'),
-                   live.get('ordered_depth'), live.get('ordered_streams'), live.get('ordered_pipeline'))
+                   live.get('ordered_depth'), live.get('ordered_streams'), live.get('ordered_pipeline'),
+                   live.get('upstream'), live.get('upstream_mask'), live.get('ai_schedule'))
         if backends.setdefault(kind, backend) != backend:
             raise ValueError('Changing backend within series')
         # Reject accidental re-use even if an archive was copied to another directory.

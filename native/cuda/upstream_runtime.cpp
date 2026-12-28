@@ -37,6 +37,8 @@ struct Counters {
     A seen{},checked{},rejected{},cpu{},gpu{},compared{},mismatch{},rows{},work{},reuse{},timeout{};
 } totals[Count];
 A h2d{},d2h{},epochs{};
+Replies replies[2];
+A factor_hits{},page_hits{};
 template<class T> T read(const void* p,size_t off){
     return market_delta_fast::load_pod<T>(static_cast<const B*>(p)+off);
 }
@@ -57,15 +59,18 @@ struct Slot {
     U generation{};
     Packet packet;
     Output expected,answer;
+    unsigned state_ids[pages];
     bool compare{};
 };
 constexpr unsigned slots=24;
 Slot queue[slots]{};
 std::atomic<unsigned> ticket{};
-Slot* claim(U generation){
+Slot* claim(U generation,bool scalar=false){
     unsigned start=ticket.fetch_add(1,std::memory_order_relaxed);
-    for(unsigned i=0;i<slots;i++){
-        Slot& s=queue[(start+i)%slots];
+    // Leave matrix slots available during bursts of speculative scalar work.
+    const unsigned first=scalar?12:0;
+    for(unsigned i=0;i<slots-first;i++){
+        Slot& s=queue[first+(start+i)%(slots-first)];
         unsigned free=Free;
         if(s.phase.compare_exchange_strong(free,Held)){
             s.generation=generation;
@@ -90,12 +95,17 @@ DWORD WINAPI service(void*){
             auto& p=s.packet;
             auto& t=totals[p.s.kind];
             if(live(s.generation)){
-                if(!gpu.run(p,s.answer))failure.store(gpu.d.error?gpu.d.error:-4);
+                if(!gpu.run(p,s.answer,s.generation,p.s.kind==Market?s.state_ids:nullptr))
+                    failure.store(gpu.d.error?gpu.d.error:-4);
                 else{
                     h2d+=gpu.sent;d2h+=gpu.received;
+                    factor_hits.store(gpu.factors.hit);
+                    page_hits.store(gpu.pages_host->hits);
                     if(s.compare){
                         ++t.compared;
                         if(std::memcmp(s.answer.y,s.expected.y,gpu.received))mismatch(p.s.kind);
+                        else if(p.s.kind>=Growth && live(s.generation))
+                            replies[p.s.kind-Growth].publish(p,s.answer,s.generation);
                     }
                 }
             }
@@ -164,6 +174,7 @@ bool market(Matrix& w,Registers& r){
     for(unsigned i=0;i<count;i++){
         auto state=reinterpret_cast<Resolve>(base+0x735760)(ids+i);
         if(!state || state==read<P>(base,0x5ca9008) || read<unsigned>(state,8)!=ids[i])return false;
+        if(count<=pages)w.slot->state_ids[i]=ids[i];
         auto x=read<P>(state,0xaf8);
         const auto n=read<unsigned>(state,0xb04);
         if(n>128 || (n && !x) || x==dst)return false;
@@ -416,9 +427,24 @@ struct Scalar {
     P block,pop;
     I words[10],result[6],old[2];
     unsigned count;
+    bool hit;
     I sample[scalar_batch*10],reference[scalar_batch*6];
 };
 thread_local Scalar sample[2]{};
+void collect_scalar(Kind k, Scalar& w,U epoch){
+    const unsigned in=k==Modifier?3:10, out=k==Modifier?1:6;
+    std::memcpy(w.sample+in*w.count,w.words,8*in);
+    std::memcpy(w.reference+out*w.count,w.result,8*out);
+    if(++w.count==scalar_batch){
+        if(auto* q=claim(epoch,true)){
+            q->packet.s={k,scalar_batch,0,0};
+            std::memcpy(q->packet.x,w.sample,8*in*w.count);
+            std::memcpy(q->expected.y,w.reference,8*out*w.count);
+            offer(*q,true);
+        }else ++totals[k].rejected;
+        w.count=0;
+    }
+}
 bool scalar(Kind k,Registers& r,bool after,U epoch){
     auto& t=totals[k];
     auto& w=sample[k-Growth];
@@ -436,42 +462,39 @@ bool scalar(Kind k,Registers& r,bool after,U epoch){
         }
         if(!equal){mismatch(k);return false;}
         ++t.checked;
-        const unsigned in=k==Modifier?3:10, out=k==Modifier?1:6;
-        std::memcpy(w.sample+in*w.count,w.words,8*in);
-        std::memcpy(w.reference+out*w.count,w.result,8*out);
-        if(++w.count==scalar_batch){
-            if(auto* q=claim(epoch)){
-                q->packet.s={k,scalar_batch,0,0};
-                std::memcpy(q->packet.x,w.sample,8*in*w.count);
-                std::memcpy(q->expected.y,w.reference,8*out*w.count);
-                offer(*q,true);
-            }else ++t.rejected;
-            w.count=0;
-        }
+        if(!w.hit)collect_scalar(k,w,epoch);
         return false;
     }
     if(w.stack || !live(epoch))return false;
     ++t.seen;
     if(w.epoch!=epoch)w.count=0;
     w.epoch=epoch;
+    const bool cache=mode==Verify || mode==Gpu;
     if(k==Modifier){
         // H is the engine's published lookup result. Never keep a bucket
         // pointer or infer a publication from the node's dirty byte.
         w.words[0]=read<I>(P(r.rbp-128),0);
         w.words[1]=read<I>(P(r.rbp),0x180);
         w.words[2]=read<I>(P(r.rbp),0x170);
-        w.result[0]=fixed_mul_100k(w.words[0],plus(w.words[1],w.words[2]));
+        w.hit=cache && replies[Modifier-Growth].read(w.words,w.result,3,1,epoch);
+        if(!w.hit)w.result[0]=fixed_mul_100k(w.words[0],plus(w.words[1],w.words[2]));
     }else{
         w.block=P(r.rbp);w.pop=P(r.rax);
         if(!w.block || !w.pop || r.r12!=U(F) || r.rsi!=0xffffffff ||
            read<U>(P(r.sp),0xc0)!=r.r13 || U(F)-r.r15!=r.r13){++t.rejected;return false;}
         GrowthInput g{read<I>(w.pop,0),read<I>(w.pop,8),read<I>(P(r.sp),64),read<I>(P(r.sp),72),
                       read<I>(P(r.sp),48),read<I>(P(r.sp),56),I(r.r15),I(r.r13),I(r.rdi),I(r.rbx)};
-        const auto z=grow(g);
-        std::memcpy(w.words,&g,sizeof g);std::memcpy(w.result,&z,sizeof z);
+        std::memcpy(w.words,&g,sizeof g);
+        w.hit=cache && replies[0].read(w.words,w.result,10,6,epoch);
+        if(!w.hit){
+            const auto z=grow(g);
+            std::memcpy(w.result,&z,sizeof z);
+        }
         w.old[0]=read<I>(w.block,56);w.old[1]=read<I>(w.block,64);
     }
+    if(w.hit)++t.reuse;
     if(mode==Verify){w.stack=r.sp;return false;}
+    if(cache && !w.hit)collect_scalar(k,w,epoch);
     if(!live(epoch))return false;
     if(k==Modifier)r.rdx=U(w.result[0]);
     else{
@@ -480,7 +503,7 @@ bool scalar(Kind k,Registers& r,bool after,U epoch){
         put(w.block,64,plus(w.old[1],w.result[5]));
         std::memcpy(w.block+16,w.result,32);
     }
-    ++t.cpu;
+    if(w.hit)++t.gpu;else ++t.cpu;
     return true;
 }
 
@@ -579,7 +602,9 @@ void report() noexcept{
             t.compared.load(),t.mismatch.load(),t.rows.load(),t.work.load(),t.reuse.load(),t.timeout.load());
     }
     if(n<=0 || unsigned(n)>=sizeof(buf)-1)return;
-    buf[n++]='\n';
+    n+=std::snprintf(buf+n,sizeof(buf)-n," factor_hits=%llu page_hits=%llu\n",
+                     factor_hits.load(),page_hits.load());
+    if(n<=0 || unsigned(n)>=sizeof(buf))return;
     DWORD done{};
     if(!WriteFile(logfile,buf,n,&done,nullptr) || done!=unsigned(n))failure=-5;
 }

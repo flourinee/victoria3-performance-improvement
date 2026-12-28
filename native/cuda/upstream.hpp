@@ -17,6 +17,7 @@ using market_delta_fast::fixed_div_100k;
 constexpr I F=100000;
 constexpr unsigned max_words=32768, max_out=1024, scalar_batch=128;
 constexpr unsigned max_targets=256, max_candidates=256;
+constexpr unsigned pages=2048, stride=128;
 enum Kind:unsigned { Market, Navy, Stats, World, Growth, Modifier, Count };
 enum Mode:unsigned { Off, Verify, Cpu, Gpu, Adaptive };
 UP_HD inline I plus(I a,I b){return I(U(a)+U(b));}

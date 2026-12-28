@@ -70,12 +70,41 @@ extern "C" __global__ void project_market_orders(const mp::Packet* p,const mp::B
 #ifdef V3_ORDERED_BATCH
 #include "upstream.hpp"
 namespace up=v3::upstream;
-extern "C" __global__ void upstream_basis(const up::Packet* p,up::First* basis) {
+extern "C" __global__ void upstream_basis(const up::Packet* p,up::First* basis,up::I* states) {
     const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(p->s.kind==up::Market){
+        if(i<p->s.rows*p->s.cols){
+            const auto index=up::U(p->x[i/p->s.cols]);
+            const unsigned change=unsigned(index>>32), j=i%p->s.cols;
+            if(change)states[unsigned(index)*up::stride+j]=p->x[p->s.rows+(change-1)*p->s.cols+j];
+        }
+        return;
+    }
+    if(p->s.kind==up::Modifier){
+        if(i<p->s.keys){
+            const auto* update=p->x+2*p->s.rows+3*i;
+            basis[up::max_words+update[0]].value=up::plus(update[1],update[2]);
+        }
+        return;
+    }
     if(i<p->s.keys*p->s.cols)basis[i]=up::first(*p,i);
 }
-extern "C" __global__ void upstream_compute(const up::Packet* p,const up::First* basis,up::Output* out) {
+extern "C" __global__ void upstream_compute(const up::Packet* p,const up::First* basis,up::I* states,up::Output* out) {
     const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(p->s.kind==up::Market && p->s.keys){
+        if(i<p->s.cols){
+            up::I sum=0;
+            for(unsigned row=0;row<p->s.rows;row++)
+                sum=up::plus(sum,states[unsigned(p->x[row])*up::stride+i]);
+            out->y[i]=sum;
+        }
+        return;
+    }
+    if(p->s.kind==up::Modifier){
+        if(i<p->s.rows)
+            out->y[i]=up::fixed_mul_100k(p->x[2*i],basis[up::max_words+p->x[2*i+1]].value);
+        return;
+    }
     if(i<p->s.jobs())up::calculate(*p,basis,*out,i);
 }
 #include "ordered_values.hpp"

@@ -37,7 +37,9 @@ class Upstream(unittest.TestCase):
                 us.evidence(root, {})
             for old, new in [('mode=2', 'mode=3'), ('pid=4', 'pid=3'),
                              ('mask=3', 'mask=1'), ('fail=0', 'fail=-5'),
-                             ('active=1', 'active=0'), ('market=1', 'market=-1')]:
+                             ('active=1', 'active=0'), ('market=1', 'market=-1'),
+                             ('stats=0', 'stats=1'), ('market=1,0,0,1', 'market=1,0,0,0'),
+                             ('market=1,0,0,1,0', 'market=1,0,0,1,1')]:
                 f.write_text(line.replace(old, new))
                 with self.assertRaises(ValueError):
                     us.evidence(root, meta)

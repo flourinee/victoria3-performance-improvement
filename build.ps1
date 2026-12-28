@@ -1,6 +1,6 @@
 param([switch]$TaskTiming, [string]$Toolchain = $env:V3_TOOLCHAIN,
       [switch]$QueueRuns, [switch]$QueueRanges, [switch]$LiveMarket,
-      [switch]$PostStudy, [switch]$ProducerWindow, [switch]$ScopeStudy, [switch]$OrderedBatch)
+      [switch]$PostStudy, [switch]$ProducerWindow, [switch]$ScopeStudy, [switch]$OrderedBatch, [switch]$AiSchedule)
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
 if (-not $Toolchain -and (Test-Path -LiteralPath '.local\toolchain.txt')) {
@@ -60,6 +60,15 @@ if ($PostStudy) {
     if ($LASTEXITCODE) { throw 'Post-study gate failed' }
 }
 $liveFlags = @()
+if ($AiSchedule) {
+    if ($TaskTiming -or $QueueRanges -or $QueueRuns -or $LiveMarket -or $PostStudy -or $ScopeStudy -or $ProducerWindow) {
+        throw 'AiSchedule can only be combined with OrderedBatch'
+    }
+    Build-Target native/ai/action_batch_test.cpp -o .local/action_batch_test.exe
+    & .local\action_batch_test.exe
+    if ($LASTEXITCODE) { throw 'AI schedule checks failed' }
+    $postFlags = @('-DV3_ACTION_BATCH','native/ai/action_runtime.cpp')
+}
 Build-Target native/cuda/ordered_test.cpp -o .local/ordered_test.exe
 & .local\ordered_test.exe
 if ($LASTEXITCODE) { throw 'Ordered projection checks failed' }

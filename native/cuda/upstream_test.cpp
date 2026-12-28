@@ -1,4 +1,5 @@
 #include "upstream.hpp"
+#include "upstream_cache.hpp"
 #include <cassert>
 #include <cstdio>
 #include <random>
@@ -9,6 +10,10 @@
 using namespace v3::upstream;
 namespace {
 Packet p;
+Packet wire;
+Factors factors;
+StatePages directory;
+Replies replies;
 Output cpu_out, gpu_out;
 First basis[max_words];
 unsigned batches{};
@@ -36,7 +41,45 @@ int main(){
     p.s={Navy,256,256,256};assert(!valid(p));
     p.s={Navy,1,2,1};p.x[5]=1;assert(!valid(p));
     p.s={Growth,scalar_batch+1,0,0};assert(!valid(p));
+    p.s={Modifier,scalar_batch,0,0};
+    for(unsigned i=0;i<scalar_batch;i++){
+        p.x[3*i]=100000+i;p.x[3*i+1]=100000;p.x[3*i+2]=42;
+    }
+    check();
+    const auto cold=factors.pack(p,wire,1);
+    assert(wire.s.keys==1 && factors.hit==scalar_batch-1);
+    check();
+    assert(factors.pack(p,wire,1)<cold && wire.s.keys==0);
+    assert(factors.pack(p,wire,2)==cold && wire.s.keys==1);
+    replies.publish(p,cpu_out,1);
+    I v=0;
+    assert(replies.read(p.x,&v,3,1,1) && v==100042);
+    assert(!replies.read(p.x,&v,3,1,2));
+    ++p.x[2];
+    assert(!replies.read(p.x,&v,3,1,1));
+    // Force conflicting keys in the same submission and then change order.
+    while(Factors::bucket(F,p.x[2])!=Factors::bucket(F,42))++p.x[2];
+    check();
+    std::swap(p.x[2],p.x[5]);check();
+    factors.pack(p,wire,2);
+    assert(wire.x[1]!=wire.x[3] && wire.s.keys>=1);
     assert(!device_worthwhile({Navy,3,2,0},Adaptive));
+    p.s={Market,3,4,0};
+    unsigned ids[]={99,1,12};
+    for(unsigned i=0;i<12;i++)p.x[i]=i;
+    for(unsigned i=0;i<6;i++){
+        if(i==2)p.x[8]++;
+        if(i==3)ids[2]+=1u<<24;
+        if(i==5)ids[2]=ids[1];
+        const auto bytes=directory.pack(p,wire,i<4?1:2,ids);
+        if(i==5)assert(!bytes);
+        else assert(wire.s.keys==(i==1?1u:i==2 || i==3?2u:4u));
+#ifdef V3_DRIVER_TEST
+        assert(cpu(p,basis,cpu_out));
+        assert(gpu.run(p,gpu_out,i<4?1:2,ids));
+        assert(!std::memcmp(cpu_out.y,gpu_out.y,32));
+#endif
+    }
     assert(!device_worthwhile({Growth,1,0,0},Gpu));
     assert(device_worthwhile({Navy,128,64,1},Adaptive));
     std::mt19937_64 gen(0x16a0750);

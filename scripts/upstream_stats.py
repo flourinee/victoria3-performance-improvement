@@ -29,11 +29,23 @@ def evidence(folder, meta):
                 or int(fields['mask']) != meta['upstream_mask'] or int(fields['fail'])):
             raise ValueError('Upstream configuration, driver or numerical mismatch')
         last = {k: int(fields[k]) for k in ('active', 'stale', 'h2d', 'd2h')}
-        for name in KINDS:
+        if 'factor_hits' in fields:
+            last['factor_hits'] = int(fields['factor_hits'])
+        if 'page_hits' in fields:
+            last['page_hits'] = int(fields['page_hits'])
+        for index, name in enumerate(KINDS):
             data = dict(zip(FIELDS, map(int, fields[name].split(',')), strict=True))
             if data['mismatch'] or min(data.values()) < 0:
                 raise ValueError('Invalid upstream counter')
+            if not meta['upstream_mask'] & (1 << index) and any(data.values()):
+                raise ValueError('Activity outside upstream mask')
+            if meta['upstream'] == 'verify' and (data['cpu'] or data['gpu']):
+                raise ValueError('Unexpected upstream write during verification')
+            if meta['upstream'] == 'cpu' and (data['gpu'] or data['compared']):
+                raise ValueError('Unexpected GPU work during CPU control')
             last[name] = data
     if not last or not last['active']:
         raise ValueError('Missing active upstream samples')
+    if not any(last[k]['checked'] or last[k]['cpu'] or last[k]['gpu'] for k in KINDS):
+        raise ValueError('No eligible upstream work')
     return last

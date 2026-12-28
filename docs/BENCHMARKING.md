@@ -71,6 +71,50 @@ python -B scripts/benchmark.py tuned --game-dir "<隔离游戏目录>" --user-di
 
 在 full-gpu 中，第二版只传输有效行。未就绪时可直接在当前数值副本上完成计算，计入 cold。旁路模式下 cold 也核对全部六个输出。h2d 和 d2h 为累积上行与下行字节，旧版没有这两列时按任务数与固定结构大小估算。设备批次耗时可与游戏线程重叠，不能从整窗耗时中直接相减。
 
+### 上游数值实验
+
+本实验随 `-OrderedBatch` 编译，未指定 `--upstream` 时不安装上游数值挂钩。以单机、跟踪开启、无其他进程的隔离副本运行。[计算规划](GPU_TASK_PLAN.md)列出原生消费者与限制。构建前确认 UCRT64、CUDA Toolkit、MSVC 及设备 0。各后端使用同一份游戏、输入、渲染设置和显存采样。
+
+~~~powershell
+./build.ps1 -OrderedBatch -Toolchain "<UCRT64 bin>"
+./.local/upstream_driver_test.exe
+./.local/ordered_driver_test.exe
+python -B -m unittest
+python -B tests/bootstrap.py
+# 游戏关闭时部署到单独的基准目录，以下命令分别启动独立进程
+$fixture = @('--game-dir','<隔离游戏目录>','--save','<存档副本.v3>','--user-dir','<设置只读来源>','--vram-stats')
+python -B scripts/benchmark.py tuned @fixture --upstream verify
+python -B scripts/benchmark.py tuned @fixture --upstream cpu
+python -B scripts/benchmark.py tuned @fixture --upstream gpu --upstream-mask 3
+python -B scripts/benchmark.py tuned @fixture --upstream adaptive --upstream-mask 11
+~~~
+
+`--upstream-mask` 按下表相加，默认 63。只开启需要核对的路径。投资仍由 `--ordered-batch` 单独控制，合测时先配 `verify`，实际交付才使用 `gpu`。两条路径的工作各自计数。
+
+| 位值 | 任务 | 开始和恢复 RVA | 原生行为 |
+|---:|---|---|---|
+| 1 | 市场归约 | `0x1050e07 → 0x1050e93` | 原生调整长度后按州收集，定义编号不连续、句柄失效或值域无法覆盖就走原循环。 |
+| 2 | 海军目标 | `0x16a07e1 → 0x16a0cb1` | 原生取得保留系数后按键构造候选表，逐行写回原选择字段。同分保留最早项，旧选择仍受阈值保护。 |
+| 4 | 国家合入州统计 | `0xe9609a → 0xe962f7` | 处理前 21 个标量和 5 组向量。原生州统计、特殊映射合并与国家标记保留。 |
+| 8 | 世界市场 | `0xd17965 → 0xd179d1` | 只合入非负、无附加记录的两组商品数。通过原生商品插入例程发布，混合情况走原逻辑。 |
+| 16 | 人口增长 | `0xe7cebe → 0xe7d803` | 十项输入求四项结果、两个累计增量。再次核对规模，保留原行中的余数和通知。 |
+| 32 | 消费修正 | `0xe714aa → 0xe71547` | 使用当前实际读到的规模、类型与州修正值，原生节点清表、传播、登记不变。 |
+
+`verify` 保留原生写入，对已接收的输入逐项比较 CPU 结果。后台再将已完成的纯数值样本交给 GPU。标量每 128 行提交一次。槽位拥塞时放弃该批核对，不能把全局调用次数当作 GPU 核对次数。`cpu` 使用相同定点运算写回。`gpu` 是强制矩阵传输的诊断档，`adaptive` 按工作量筛选，统计合并保留原生。GPU 未启动、超时、会话变化或联机时，对尚未处理的部分走原程序，禁止重放已提交动作。
+
+`engine.csv.upstream` 按进程累计采样，`run.json` 中的 `upstream_metrics` 保存最后一条。每项依次为进入、原生核对、拒绝或未采集、CPU 写回、GPU 写回、设备核对批次、差异、行数、行列乘积、复用、超时。核对档不计入速度比较。比较脚本需要相同的 `--vram-stats` 条件。若 `overlap.txt` 出现、时间点合并、模拟或检查点不符、错误多重集有变化，则该轮不作为提速证据。
+
+### 与动作周期表和地区筛选合测
+
+`-OrderedBatch -AiSchedule` 同时编译两套实验。CPU 动作周期表与地区过滤沿用 `experiment/ai-region-cost` 的思路和 `87f696b` 的 CPU 实现。仅在原版脚本、无 Mod 的单机固定输入中允许地区筛选。启动和退出均核对脚本哈希。`--ai-schedule region-check-cpu` 保留原判断，`region-cpu` 应用两项优化，`cpu` 只使用动作周期表。部署到隔离目录后可沿用上面的 `$fixture` 参数。
+
+~~~powershell
+python -B scripts/benchmark.py tuned @fixture --ai-schedule region-check-cpu --upstream verify
+python -B scripts/benchmark.py tuned @fixture --ai-schedule region-cpu
+~~~
+
+人口增长和消费修正在 `gpu` 档对完整输入和会话代都匹配的就绪结果才写回。未命中时 CPU 当行计算并异步收集数值副本。设备按类型量、州修正量完整匹配常驻槽。不同键撞槽时使用批内临时区。`factor_hits` 统计设备侧基础量引用命中，标量的 `gpu` 才是使用了 GPU 回复的实际行数。`adaptive` 不为标量项等待设备。与其他选项组合时仍须单独核对每个启用项的调用和命中。
+
 ### 投资估价和市场差额的有序批处理
 
 `-OrderedBatch` 单独构建，在投资评分内成批收集商品，按原顺序交付计算结果。[调用链和回退条件](ENGINE_RE_NOTES.md#市场计算的同步边界与可复用输入)列出了作用范围。该构建使用 CUDA 设备 0。实验开关只对有原生跟踪的单机自选存档生效，不能与 `--live-market`、人口任务或其他诊断组合使用。
