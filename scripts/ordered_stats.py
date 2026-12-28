@@ -1,7 +1,7 @@
 """Validate final counters from the isolated investment and market experiment."""
 
 import live_stats
-from v3 import ORDERED, validate_ordered
+from v3 import ORDERED, PIPELINES, validate_ordered
 
 
 def ordered_evidence(meta, *, allow_shadow=False):
@@ -17,7 +17,8 @@ def ordered_evidence(meta, *, allow_shadow=False):
                      meta.get('profile') == 'tuned', meta.get('cuda_capture'), meta.get('live_market'),
                      meta.get('market_device', 0), meta.get('pop_jobs', 0), meta.get('scope_study'),
                      meta.get('post_study'), meta.get('producer_window'),
-                     depth=meta.get('ordered_depth', 0), streams=meta.get('ordered_streams', 3))
+                     depth=meta.get('ordered_depth', 0), streams=meta.get('ordered_streams', 3),
+                     pipeline=meta.get('ordered_pipeline', 'plain'))
     counts = {}
     for pair in line.split()[1:]:
         key, _, value = pair.partition('=')
@@ -40,8 +41,15 @@ def ordered_evidence(meta, *, allow_shadow=False):
     for k in ('batches', 'computed', 'queued', 'h2d'):
         if k not in counts or bool(counts[k]) != (mode != 'cpu'):
             raise ValueError('Missing or unexpected CUDA work')
+    phase = PIPELINES.index(meta.get('ordered_pipeline', 'plain'))
+    if 'ordered_pipeline' in meta or 'pipeline' in counts:
+        if ('ordered_pipeline' not in meta or counts.get('pipeline') != phase
+                or not set(EXTRA) <= counts.keys()):
+            raise ValueError('Pipeline identity or counter mismatch')
+        validate_split(counts, phase)
+    low, high = (112, 2032) if phase else (168, 1960)
     if (not counts['batches'] <= counts['computed'] <= counts['queued'] or
-            not 168 * counts['computed'] <= counts['h2d'] <= 1960 * counts['queued']):
+            not low * counts['computed'] <= counts['h2d'] <= high * counts['queued']):
         raise ValueError('Invalid ordered batch sizes')
     if mode not in ('gpu', 'verify') and any(counts.get(k) != 0 for k in
             ('scores', 'forecasts', 'predicted', 'countries', 'prefetch_sent', 'prefetch_used')):
@@ -69,10 +77,34 @@ SAMPLED = ('price', 'market', 'late', 'first_total', 'first_ready', 'no_slot', '
            'used_cross', 'first_cross', 'saturated', 'reordered', 'conflicts')
 
 
+EXTRA = ('warm_prices', 'warm_needs', 'refs', 'delta_only', 'dense', 'mirror_before', 'mirror_after',
+         'refreshed', 'rebase_hits', 'delta_hits', 'urgent', 'mixed', 'edits', 'patches', 'right', 'wrong')
+
+
+def validate_split(counts, phase):
+    if phase:
+        if (not counts['patches'] or not counts['dense'] or not counts['warm_prices'] or
+                counts['warm_needs'] > counts['refs'] or counts['warm_prices'] > counts['queued'] or
+                counts['delta_only'] > counts['warm_prices'] or counts['refs'] > 2 * counts['queued'] or
+                counts['edits'] > 16 * counts['refs'] or counts['rebase_hits'] > counts['right'] or
+                counts['mirror_before'] > counts.get('first_ready', 0) or
+                counts['mirror_after'] > counts.get('first_total', 0)):
+            raise ValueError('Invalid resident basis evidence')
+    elif any(counts[k] for k in EXTRA[:-2]):
+        raise ValueError('Unexpected resident work')
+    if ((phase < 2 and (counts['refreshed'] or counts['rebase_hits'] or counts['delta_hits'])) or
+            bool(counts['urgent']) != (phase >= 3) or (phase < 3 and counts['mixed']) or
+            bool(counts['mirror_before'] + counts['mirror_after']) != (phase == 4)):
+        raise ValueError('Pipeline stages differ from declared mode')
+
+
 def ordered_window(folder, meta):
     """Counters between the first and last engine samples inside the timed window."""
     first, last = live_stats.bounds(folder, meta)
     start = int((folder/'clock_ms.txt').read_text())
+    extended = 'ordered_pipeline' in meta
+    sampled = SAMPLED + EXTRA if extended else SAMPLED
+    phase = PIPELINES.index(meta['ordered_pipeline']) if extended else None
     points = []
     for line in (folder/'engine.csv.ordered').read_text(encoding='ascii').splitlines():
         fields = line.split()
@@ -88,20 +120,29 @@ def ordered_window(folder, meta):
             row[key] = int(val)
         if (row.get('pid') != meta['pid'] or row.get('mode') != ORDERED[meta['ordered_batch']]
                 or row.get('depth') != meta['ordered_depth'] or row.get('streams') != meta['ordered_streams']
-                or not set(SAMPLED + ('ms', 'epoch', 'active')) <= row.keys()
+                or row.get('pipeline') != phase
+                or not set(sampled + ('ms', 'epoch', 'active')) <= row.keys()
                 or any(row.get(k) != 0 for k in ('error', 'bad_order', 'stale', 'mismatch'))):
             raise ValueError('Wrong ordered session or unsafe results')
         if first <= (row['ms'] - start) / 1000 <= last:
             if not row['active'] or (points and (row['epoch'] != points[-1]['epoch'] or
-                    any(row[k] < points[-1][k] for k in SAMPLED + ('ms',)))):
+                    any(row[k] < points[-1][k] for k in sampled + ('ms',)))):
                 raise ValueError('Inactive, reset or out-of-order sample')
             points.append(row)
     if len(points) < 2 or points[-1]['ms'] <= points[0]['ms']:
         raise ValueError('Missing ordered window data')
-    result = {k: points[-1][k] - points[0][k] for k in SAMPLED}
+    result = {k: points[-1][k] - points[0][k] for k in sampled}
     total = result['price'] + result['market']
     if not total or not result['first_total'] or result['late'] > total:
         raise ValueError('Empty ordered window')
     result.update(span_ms=points[-1]['ms']-points[0]['ms'], samples=len(points),
                   timely=1-result['late']/total, first_timely=result['first_ready']/result['first_total'])
+    if extended:
+        mirrors = result['mirror_before'] + result['mirror_after']
+        direct = total - result['late'] - mirrors
+        if direct < 0 or result['mirror_before'] > result['first_ready']:
+            raise ValueError('Inconsistent hybrid reads')
+        result.update(full_ready=direct/total,
+                      full_first=(result['first_ready']-result['mirror_before'])/result['first_total'],
+                      d2h=result['computed'] * (48 if phase == 4 else 24))
     return result

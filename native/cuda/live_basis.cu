@@ -74,4 +74,18 @@ extern "C" __global__ void score_orders(const ordered::Header* input,ordered::An
     const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i<count)output[i]=ordered::project(input,count,i);
 }
+#include "ordered_resident.hpp"
+namespace split=ordered::split;
+extern "C" __global__ void build_order_bases(const split::Packet* p,split::Device* table) {
+    const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    split::prepare(*p,*table,i);
+}
+extern "C" __global__ void apply_order_deltas(const split::Packet* p,const split::Device* table,
+                                               ordered::Answer* output,split::Quote* spare) {
+    const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i<p->size){
+        output[i]=split::finish(*p,*table,i);
+        if(spare)spare[i]=table->price[p->orders()[i].price];
+    }
+}
 #endif

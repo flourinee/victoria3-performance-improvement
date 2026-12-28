@@ -82,6 +82,8 @@ def enabled_run(folder, kind, builds):
     stats['backend'] = live_stats.inspect(folder, meta)
     if 'ordered_batch' in meta:
         stats['backend']['ordered_batch'] = meta['ordered_batch']
+        if 'ordered_pipeline' in meta:
+            stats['backend']['ordered_pipeline'] = meta['ordered_pipeline']
         if 'ordered_depth' in meta:
             stats['backend'].update(ordered_depth=meta['ordered_depth'], ordered_streams=meta['ordered_streams'])
     if 'scope_study' in meta:
@@ -151,7 +153,8 @@ def series(folders, builds, order="abba", backend_pair=None):
             ordered = backend_pair in ('ordered', 'ordered-cpu')
             if live.get('ordered_batch' if ordered else 'backend') != kind:
                 raise ValueError('Unexpected backend order on the same candidate build')
-            if ordered and (set(live) - {'ordered_batch', 'ordered_depth', 'ordered_streams'}
+            if ordered and (set(live) - {'ordered_batch', 'ordered_depth', 'ordered_streams', 'ordered_pipeline'}
+                            or live.get('ordered_pipeline', 'plain') != 'plain'
                             or live.get('ordered_depth', 0) or live.get('ordered_streams', 3) != 3):
                 raise ValueError('Ordered comparison requires isolated runs')
             if not ordered and backend_pair not in ('basis', 'full'):
@@ -162,7 +165,7 @@ def series(folders, builds, order="abba", backend_pair=None):
                     raise ValueError('Pipeline comparison requires one device and market-only runs')
         backend = (live.get('backend'), live.get('device'), live.get('pop_jobs', 0),
                    live.get('post_study'), live.get('scope_study'), live.get('ordered_batch'),
-                   live.get('ordered_depth'), live.get('ordered_streams'))
+                   live.get('ordered_depth'), live.get('ordered_streams'), live.get('ordered_pipeline'))
         if backends.setdefault(kind, backend) != backend:
             raise ValueError('Changing backend within series')
         # Reject accidental re-use even if an archive was copied to another directory.

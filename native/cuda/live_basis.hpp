@@ -138,12 +138,18 @@ struct Basis {
         }
         return {I(a),I(b),I(total),I(next_total),I(sum),I(next_sum)};
     }
-    Result finish(const Key& key,const Changes& change) const noexcept {
+    // In device code the compact resident key needs only weight and price.
+    template<class Source>
+    V3_BASIS_HD Result finish(const Source& key,const Changes& change) const noexcept {
         using namespace market;
         U next=sum;
         I replacements[max_rows];
         for(unsigned bits=change.changed;bits;bits&=bits-1) {
+#ifdef __CUDA_ARCH__
+            const unsigned j=unsigned(__ffs(int(bits))-1);
+#else
             const unsigned j=std::countr_zero(bits);
+#endif
             const auto& v=rows[j];
             I p=price_product(I(v.diff+U(change.delta[j])),std::int16_t(key.rows[j].price));
             replacements[j]=p>0?p:0;
@@ -153,7 +159,11 @@ struct Basis {
         if(I(sum)<=0 || I(next)<=0)return out;
         U target=0;
         for(unsigned bits=change.target;bits;bits&=bits-1)
+#ifdef __CUDA_ARCH__
+            target+=U(rows[__ffs(int(bits))-1].clamped);
+#else
             target+=U(rows[std::countr_zero(bits)].clamped);
+#endif
         out.target_orig_clamped=I(target);
         out.sum_orig_clamped=I(total);
         if (!change.changed) {

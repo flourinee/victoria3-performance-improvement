@@ -23,7 +23,7 @@ import vram
 from benchmark_errors import ErrorHistory
 from benchmark_install import resolve_exe, verify_install
 from benchmark_save import custom_window, read_date
-from v3 import (ALLOCATOR, DEPTHS, EXE_HASH, LOCAL, ORDERED, STREAMS, TASK_MODE,
+from v3 import (ALLOCATOR, DEPTHS, EXE_HASH, LOCAL, ORDERED, PIPELINES, STREAMS, TASK_MODE,
                 check_game, digest, launch, validate_ordered)
 
 INPUT_HASH = 'd2f452420f2614053acde7f2a2fd8181d83923050d000a1b78e6f1ec807aee39'
@@ -406,10 +406,10 @@ def replay(profile, navy_copy=False, *, vulkan=False, late=False, war=None, year
            game_dir=None, save=None, user_dir=None, visible=False, cuda_capture=False,
            live_market=None, market_device=0, vram_stats=False, min_free_vram_mib=6144,
            pop_jobs=0, post_study=None, producer_window=None, scope_study=None, ordered_batch=None,
-           ordered_depth=0, ordered_streams=3):
+           ordered_depth=0, ordered_streams=3, ordered_pipeline='plain'):
     validate_ordered(ordered_batch, profile == 'tuned' and save is not None, cuda_capture, live_market,
                      market_device, pop_jobs, post_study, producer_window, scope_study,
-                     depth=ordered_depth, streams=ordered_streams)
+                     depth=ordered_depth, streams=ordered_streams, pipeline=ordered_pipeline)
     if ordered_batch is not None:
         vram_stats = True
     if scope_study is not None:
@@ -456,7 +456,8 @@ def replay(profile, navy_copy=False, *, vulkan=False, late=False, war=None, year
     if cuda_capture:
         meta['cuda_capture'] = True
     if ordered_batch is not None:
-        meta.update(ordered_batch=ordered_batch, ordered_depth=ordered_depth, ordered_streams=ordered_streams)
+        meta.update(ordered_batch=ordered_batch, ordered_depth=ordered_depth, ordered_streams=ordered_streams,
+                    ordered_pipeline=ordered_pipeline)
     if scope_study is not None:
         meta['scope_study'] = scope_study
     if post_study is not None:
@@ -636,7 +637,8 @@ def run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing):
                       pop_jobs=meta.get('pop_jobs', 0), post_study=meta.get('post_study'),
                       producer_window=meta.get('producer_window'), scope_study=meta.get('scope_study'),
                       ordered_batch=meta.get('ordered_batch'), ordered_depth=meta.get('ordered_depth', 0),
-                      ordered_streams=meta.get('ordered_streams', 3))
+                      ordered_streams=meta.get('ordered_streams', 3),
+                      ordered_pipeline=meta.get('ordered_pipeline', 'plain'))
         meta.update(pid=game.pid, exit_code=None, error_log_sha256=[])
         print(folder, game.pid, flush=True)
         command = game.cmdline()
@@ -734,6 +736,8 @@ if __name__ == '__main__':
     parser.add_argument('profile', choices=['base', 'tuned'])
     parser.add_argument('--navy-copy', action='store_true')
     study = parser.add_mutually_exclusive_group()
+    parser.add_argument('--ordered-pipeline', choices=PIPELINES, default='plain',
+                        help='逐级启用基础量常驻、按商品更新预测、跨候选优先调度和混合估价')
     parser.add_argument('--ordered-depth', type=int, choices=DEPTHS, default=0,
                         help='跨候选预取窗口，0 沿用仅按州预取的版本')
     parser.add_argument('--ordered-streams', type=int, choices=STREAMS, default=3,

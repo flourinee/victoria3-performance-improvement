@@ -36,6 +36,8 @@ std::atomic<int> error{};
 enum class Mode : unsigned { off, cpu, verify, gpu, eager_verify, eager };
 Mode mode{};
 unsigned horizon{},stream_count=3;
+// 0 compact control, 1 resident, 2 rebase, 3 priority, 4 hybrid quote reuse.
+unsigned pipeline{};
 HANDLE metrics=INVALID_HANDLE_VALUE;
 bool shadow() noexcept {return mode==Mode::verify || mode==Mode::eager_verify;}
 bool predict() noexcept {return mode==Mode::gpu || mode==Mode::verify;}
@@ -48,7 +50,9 @@ Count scores{},frames{},vectors{},decoded{},invalid{},empty{},duplicates{},reent
       active_values{},active_demands{},out_of_order{},upload_bytes{},
       countries{},states{},prefetched{},prefetch_hits{},
       windows{},candidates{},max_ahead{},visited{},predictions{},cross_sent{},cross_used{},
-      cross_first{},first_ready{},first_total{},conflicts{},missed_slots{},saturated{};
+      cross_first{},first_ready{},first_total{},conflicts{},missed_slots{},saturated{},
+      warm_prices{},warm_needs{},refs{},delta_only{},dense_bytes{},mirror_before{},mirror_after{},
+      refreshed{},rebase_hits{},delta_hits{},priority_sent{},priority_mixed{},edits{},patched{};
 LARGE_INTEGER frequency{};
 template<class T> T get(P p,unsigned offset) noexcept {
     return market::load_pod<T>(p+offset);
@@ -151,6 +155,106 @@ struct Context {
     }
 };
 
+// A numerical hint can cross building types within a state. Only replace
+// the base columns. The old order, masks and limits remain a prediction.
+struct Recent {
+    SRWLOCK lock{};
+    U epoch{},tag{};
+    Item data{};
+};
+Recent fresh[8192]{};
+U recent_key(unsigned state,unsigned good) noexcept {
+    return (U(state)<<32)|good;
+}
+Recent& recent_entry(U key) noexcept {
+    return fresh[((key^(key>>29))*0x9e3779b97f4a7c15ULL)>>51];
+}
+void observe_base(unsigned state,unsigned good,U epoch,const Item& item) noexcept {
+    const auto key=recent_key(state,good);
+    auto& x=recent_entry(key);
+    if(!TryAcquireSRWLockExclusive(&x.lock))return;
+    x.epoch=epoch;x.tag=key;x.data=item;
+    ReleaseSRWLockExclusive(&x.lock);
+}
+bool rebase(Item& item,const Item& newer) noexcept {
+    auto& d=item.demand;
+    const auto& rhs=newer.demand;
+    if(d.local!=rhs.local || d.price!=rhs.price || d.count!=rhs.count)return false;
+    for(unsigned j=0;j<d.count;++j){
+        const auto& a=d.rows[j].input;
+        const auto& b=rhs.rows[j].input;
+        if(a.count!=b.count)return false;
+        for(unsigned k=0;k<a.count;++k){
+            const auto& u=a.rows[k];const auto& v=b.rows[k];
+            if(u.target!=v.target || u.price!=v.price || u.weight!=v.weight ||
+               u.minimum!=v.minimum || u.maximum!=v.maximum)return false;
+        }
+    }
+    const Pair order=item.price.extra[1];
+    item.price=newer.price;item.price.extra[1]=order;
+    d.access=rhs.access;
+    for(unsigned j=0;j<d.count;++j){
+        auto& r=d.rows[j];const auto& src=rhs.rows[j];
+        r.local=src.local;r.world=src.world;
+        r.input.divisor=src.input.divisor;
+        for(unsigned k=0;k<r.input.count;++k){
+            auto& a=r.input.rows[k];
+            a.original=src.input.rows[k].original;a.state=src.input.rows[k].state;
+        }
+    }
+    return true;
+}
+bool same_change(const Item& a,const Item& b) noexcept {
+    if(std::memcmp(&a.price.extra[1],&b.price.extra[1],sizeof(Pair)) ||
+       a.demand.limit!=b.demand.limit || a.demand.count!=b.demand.count)return false;
+    for(unsigned j=0;j<a.demand.count;++j){
+        const auto& x=a.demand.rows[j].input;
+        const auto& y=b.demand.rows[j].input;
+        if(x.count!=y.count)return false;
+        for(unsigned k=0;k<x.count;++k)
+            if(x.rows[k].delta!=y.rows[k].delta || x.rows[k].target!=y.rows[k].target)return false;
+    }
+    return true;
+}
+bool refresh(Item& item,unsigned state,unsigned good,U epoch) noexcept {
+    auto key=recent_key(state,good);
+    auto& x=recent_entry(key);
+    if(!TryAcquireSRWLockShared(&x.lock))return false;
+    bool changed=false;
+    if(x.epoch==epoch && x.tag==key && std::memcmp(&item,&x.data,sizeof(item))){
+        Item old=item;
+        changed=rebase(item,x.data) && std::memcmp(&old,&item,sizeof(item));
+    }
+    ReleaseSRWLockShared(&x.lock);
+    if(changed)++refreshed;
+    return changed;
+}
+
+struct Mirror {
+    SRWLOCK lock{};
+    U epoch{};
+    bool live{};
+    split::PriceKey key{};
+    split::Quote quote{};
+};
+Mirror mirrors[split::prices]{};
+void offer(const Price& p,const split::Quote& answer,U epoch) noexcept {
+    const auto k=split::key(p);
+    auto& e=mirrors[split::bucket(k)];
+    if(!TryAcquireSRWLockExclusive(&e.lock))return;
+    e.epoch=epoch;e.key=k;e.quote=answer;e.live=true;
+    ReleaseSRWLockExclusive(&e.lock);
+}
+bool reuse_price(const Price& p,U epoch,bool first,I& answer) noexcept {
+    const auto k=split::key(p);
+    auto& e=mirrors[split::bucket(k)];
+    if(!TryAcquireSRWLockShared(&e.lock))return false;
+    const bool ok=e.live && e.epoch==epoch && !std::memcmp(&k,&e.key,sizeof(k));
+    if(ok)answer=first ? e.quote.before : ratio(e.quote.base,p.extra[1]);
+    ReleaseSRWLockShared(&e.lock);
+    return ok;
+}
+
 // A stamp identifies one numerical input, not a game object. An unfinished
 // entry is never overwritten in its session. The worker can retire streams in
 // any order. Only the caller's Order cursor may write a value back to the game.
@@ -159,13 +263,13 @@ struct alignas(64) Cell {
     SRWLOCK lock{};
     enum State { vacant, pending, issued, complete } state{};
     U epoch{},stamp{};
-    bool from_list{};
+    bool from_list{},priority{};
     U origin{};
     Item input{};
     Answer answer{};
 };
 Cell cache[slots]{};
-std::atomic<U> pending[slots/64]{};
+std::atomic<U> pending[slots/64]{},urgent[slots/64]{};
 struct Ticket { unsigned slot; U stamp; };
 struct Route {
     Ticket ticket{};
@@ -177,7 +281,7 @@ struct Route {
 void notify() noexcept {
     if(sleeping.exchange(false,std::memory_order_acq_rel))SetEvent(wake);
 }
-bool reserve(const Item& item,U epoch,Route& dst,bool& send,bool from_list=false,U origin=0) noexcept {
+bool reserve(const Item& item,U epoch,Route& dst,bool& send,bool from_list=false,U origin=0,bool forecast=false) noexcept {
     if(mode==Mode::cpu) {
         dst.answer=compute(item);
         dst.valid=dst.available=true;
@@ -206,7 +310,9 @@ bool reserve(const Item& item,U epoch,Route& dst,bool& send,bool from_list=false
         if(from_list)++prefetched;
         ++cell.stamp;
         cell.state=Cell::pending;
-        pending[index/64].fetch_or(U(1)<<(index%64),std::memory_order_release);
+        cell.priority=pipeline>=3 && (from_list || origin || forecast);
+        (cell.priority ? urgent : pending)[index/64].fetch_or(U(1)<<(index%64),std::memory_order_release);
+        if(cell.priority)++priority_sent;
         send=true;
         ++enqueued;
     }
@@ -237,34 +343,46 @@ struct Flight {
     Tag jobs[batch_size]{};
     U start{},sequence{};
 };
-unsigned collect(Stream& lane,Flight& flight,unsigned& cursor) noexcept {
-    unsigned n=0;
+unsigned take(Stream& lane,Flight& flight,unsigned& cursor,unsigned n,bool priority) noexcept {
+    auto* queue=priority ? urgent : pending;
     for(unsigned k=0;k<slots/64 && n<batch_size;++k){
         const auto wi=cursor;
         cursor=(cursor+1)%(slots/64);
-        if(!pending[wi].load(std::memory_order_acquire))continue;
-        auto bits=pending[wi].exchange(0,std::memory_order_acq_rel);
+        if(!queue[wi].load(std::memory_order_acquire))continue;
+        auto bits=queue[wi].exchange(0,std::memory_order_acq_rel);
         while(bits && n<batch_size) {
             const auto index=wi*64+std::countr_zero(bits);
             bits&=bits-1;
             auto& cell=cache[index];
             AcquireSRWLockExclusive(&cell.lock);
-            if(cell.state==Cell::pending && current(cell.epoch)){
+            if(cell.state==Cell::pending && cell.priority==priority && current(cell.epoch)){
                 lane.keys[n]=cell.input;
                 flight.jobs[n++]={{index,cell.stamp},cell.epoch};
                 cell.state=Cell::issued;
             }
             ReleaseSRWLockExclusive(&cell.lock);
         }
-        if(bits)pending[wi].fetch_or(bits,std::memory_order_release);
+        if(bits)queue[wi].fetch_or(bits,std::memory_order_release);
     }
     return n;
+}
+unsigned collect(Stream& lane,Flight& flight,unsigned& cursor,U turn=0) noexcept {
+    // Start three of four batches with future candidate work, and give the
+    // oldest queue a guaranteed first pass on the fourth. Never wait to fill.
+    const bool first=pipeline>=3 && (turn&3)!=3;
+    const auto n=take(lane,flight,cursor,0,first);
+    if(pipeline<3 || n==batch_size)return n;
+    const auto m=take(lane,flight,cursor,n,!first);
+    if(n && m>n)++priority_mixed;
+    return m;
 }
 bool publish(Stream& lane,const Flight& flight,unsigned n) noexcept {
     device_ticks+=now()-flight.start;
     for(unsigned i=0;i<n;++i)if(!i || shadow()){
         const auto oracle=compute(lane.keys[i]);
-        if(std::memcmp(&oracle,&lane.results[i],sizeof(oracle))){
+        const auto price=split::quote(split::key(lane.keys[i].price));
+        if(std::memcmp(&oracle,&lane.results[i],sizeof(oracle)) ||
+           (lane.export_quotes && std::memcmp(&price,lane.quotes()+i,sizeof(price)))){
             ++mismatches;
             fail(-32);return false;
         }
@@ -276,6 +394,7 @@ bool publish(Stream& lane,const Flight& flight,unsigned n) noexcept {
         AcquireSRWLockExclusive(&cell.lock);
         if(cell.state==Cell::issued && cell.stamp==tag.ticket.stamp &&
            cell.epoch==tag.generation && current(tag.generation)){
+            if(lane.export_quotes)offer(cell.input.price,lane.quotes()[i],cell.epoch);
             cell.answer=lane.results[i];
             cell.state=Cell::complete;
         } else ++squashed;
@@ -291,7 +410,7 @@ DWORD WINAPI worker(void*){
     std::optional<Stream> lanes[max_lanes];
     Flight flights[max_lanes]{};
     for(unsigned k=0;k<stream_count;++k)
-        if(!lanes[k].emplace(driver,api).init()){fail(driver.error);return 0;}
+        if(!lanes[k].emplace(driver,api).init(pipeline!=0,pipeline==4)){fail(driver.error);return 0;}
     enabled=true;
     unsigned cursor=0;
     U sequence=0,last=0;
@@ -310,11 +429,18 @@ DWORD WINAPI worker(void*){
                 else last=flight.sequence;
                 progress=true;
             }
-            const auto n=collect(lane,flight,cursor);
+            const auto n=collect(lane,flight,cursor,sequence);
             if(n){
                 flight.sequence=++sequence;
                 flight.start=now();
-                if(!lane.submit(n)){fail(driver.error);return 0;}
+                if(!lane.submit(n,flight.jobs[0].generation)){fail(driver.error);return 0;}
+                if(lane.directory){
+                    const auto& d=*lane.directory;
+                    const auto& p=*static_cast<const split::Packet*>(lane.packet);
+                    warm_prices+=d.warm_prices;warm_needs+=d.warm_needs;refs+=d.references;
+                    delta_only+=d.delta_only;dense_bytes+=d.dense;
+                    edits+=p.edits;patched+=p.price_writes+p.need_writes;
+                }
                 upload_bytes+=lane.upload;
                 ++batches;max_count(maximum,n);
                 ++depth;
@@ -328,6 +454,8 @@ DWORD WINAPI worker(void*){
         sleeping.exchange(true,std::memory_order_acq_rel);
         bool ok=true;
         for(auto& bits:pending)if(bits.load(std::memory_order_acquire)){ok=false;break;}
+        if(ok && pipeline>=3)
+            for(auto& bits:urgent)if(bits.load(std::memory_order_acquire)){ok=false;break;}
         if(ok && enabled.load() && WaitForSingleObject(wake,INFINITE)!=WAIT_OBJECT_0){fail(-30);break;}
         sleeping=false;
     }
@@ -338,7 +466,8 @@ DWORD WINAPI worker(void*){
 // The learned trace contains only numerical values from a prior scoring call.
 struct Prediction {
     U tag{},epoch{};
-    unsigned n{};
+    unsigned n{},state_id{};
+    bool rebased[width]{};
     unsigned ids[width]{};
     Item items[width];
     Route routes[width]{};
@@ -347,7 +476,7 @@ struct Prediction {
 struct History {
     SRWLOCK lock{};
     U tag{},epoch{};
-    Confidence confidence{};
+    Confidence confidence{0};
     unsigned n{},observations{};
     unsigned ids[width]{};
     Item items[width]{};
@@ -380,8 +509,8 @@ constexpr unsigned trace_rows=2,trace_count=8192;
 struct Trace {
     SRWLOCK lock{};
     U key{},epoch{};
-    unsigned n{},seen{};
-    Confidence confidence{};
+    unsigned n{},seen{},state_id{},goods[trace_rows]{};
+    Confidence confidence{0};
     Item items[trace_rows]{};
 };
 Trace traces[trace_count]{};
@@ -400,10 +529,13 @@ void remember(const Frame& f) noexcept {
     }else{
         bool same=false;
         for(unsigned i=0;i<n && i<t.n;++i)
-            if(!std::memcmp(t.items+i,f.items+i,sizeof(Item)))same=true;
+            if(pipeline>=2 ? (t.goods[i]==f.ids[i] && same_change(t.items[i],f.items[i]))
+                           : !std::memcmp(t.items+i,f.items+i,sizeof(Item)))same=true;
         t.confidence.train(same);
     }
     ++t.seen;t.n=n;
+    t.state_id=get<unsigned>(f.state,8);
+    std::memcpy(t.goods,f.ids,n*sizeof(unsigned));
     std::memcpy(t.items,f.items,n*sizeof(Item));
     ReleaseSRWLockExclusive(&t.lock);
 }
@@ -435,7 +567,11 @@ void ahead(const Pool& w,unsigned i,bool& send) noexcept {
         ++predictions;
         for(unsigned j=0;j<t.n;++j){
             Route hint{};
-            reserve(t.items[j],w.epoch,hint,send,false,w.token(i));
+            if(pipeline>=2){
+                Item guess=t.items[j];
+                refresh(guess,t.state_id,t.goods[j],w.epoch);
+                reserve(guess,w.epoch,hint,send,false,w.token(i));
+            }else reserve(t.items[j],w.epoch,hint,send,false,w.token(i));
         }
     }
     ReleaseSRWLockShared(&t.lock);
@@ -555,13 +691,18 @@ void* WINAPI on_country(P context,P owner) {
             states+=n;
             bool send=false;
             for(unsigned i=0;i<n;++i){
-                const auto tag=make_tag(get<unsigned>(ids,i*4),type);
+                const auto state_id=get<unsigned>(ids,i*4);
+                const auto tag=make_tag(state_id,type);
                 auto& h=history[tag&2047];
                 if(!TryAcquireSRWLockShared(&h.lock))continue;
                 if(eligible(h,tag,epoch)){
                     for(unsigned j=0;j<h.n;++j){
                         Route discard{};
-                        reserve(h.items[j],epoch,discard,send,true);
+                        if(pipeline>=2){
+                            Item guess=h.items[j];
+                            refresh(guess,state_id,h.ids[j],epoch);
+                            reserve(guess,epoch,discard,send,true);
+                        }else reserve(h.items[j],epoch,discard,send,true);
                     }
                 }
                 ReleaseSRWLockShared(&h.lock);
@@ -585,7 +726,8 @@ void speculate(Prediction& p) noexcept {
     ++forecasts;
     bool send=false;
     for(unsigned j=0;j<p.n;++j) {
-        reserve(p.items[j],p.epoch,p.routes[j],send);
+        if(pipeline>=2)p.rebased[j]=refresh(p.items[j],p.state_id,p.ids[j],p.epoch);
+        reserve(p.items[j],p.epoch,p.routes[j],send,false,0,true);
         ++predicted;
     }
     if(send)notify();
@@ -615,7 +757,8 @@ void* WINAPI on_score(void* out,unsigned kind,P a,P b,P c,P d,P e,P f) {
     Prediction p;
     in_score=true;
     struct Leave{~Leave(){prediction=nullptr;in_score=false;}} leave;
-    p.tag=make_tag(get<unsigned>(c,8),a);
+    p.state_id=get<unsigned>(c,8);
+    p.tag=make_tag(p.state_id,a);
     p.epoch=session_reset::generation();
     prediction=&p;
     ++scores;
@@ -669,22 +812,33 @@ bool prepare_vector(Frame& f, P map) noexcept {
     if(!current(f.epoch))return false;
     const auto* p=prediction;
     bool same=p && p->n==n && p->epoch==f.epoch && p->tag==make_tag(get<unsigned>(f.state,8),get<P>(f.args,8));
-    bool send=false;
+    bool send=false,matched_delta=same;
     for(unsigned i=0;i<n;++i) {
         auto& route=f.routes[i];
         route={};
-        if(p && p->n && p->epoch==f.epoch && i<p->n && f.ids[i]==p->ids[i] &&
-           !std::memcmp(&f.items[i],&p->items[i],sizeof(Item))){
+        unsigned index=i;
+        if(pipeline>=2 && p){
+            index=0;
+            while(index<p->n && f.ids[i]!=p->ids[index])++index;
+        }
+        const bool comparable=p && p->epoch==f.epoch && index<p->n && f.ids[i]==p->ids[index];
+        if(comparable && !std::memcmp(&f.items[i],&p->items[index],sizeof(Item))){
             ++right;
-            route=p->routes[i];route.predicted=route.valid;
+            route=p->routes[index];route.predicted=route.valid;
+            if(p->rebased[index])++rebase_hits;
         }else{
             if(p && p->n)++wrong;
             same=false;
         }
+        if(pipeline>=2){
+            if(comparable && same_change(f.items[i],p->items[index]))++delta_hits;
+            else matched_delta=false;
+            observe_base(get<unsigned>(f.state,8),f.ids[i],f.epoch,f.items[i]);
+        }
         if(!route.valid)reserve(f.items[i],f.epoch,route,send);
     }
     if(send)notify();
-    train(f,same);
+    train(f,pipeline>=2?matched_delta:same);
     if(horizon)remember(f);
     decoded+=n;
     if(n>1)++multi;
@@ -722,7 +876,8 @@ bool retire_price(Frame& f,bool first,P state,P good,P num,P den,I& v) noexcept 
     ++active_values;
     if(first)++first_total;
     auto& route=f.routes[i];
-    if(!read_ready(route,f.items[i],f.epoch)){
+    const bool full_answer=read_ready(route,f.items[i],f.epoch);
+    if(!full_answer && (pipeline!=4 || !reuse_price(f.items[i].price,f.epoch,first,v))){
         if(!route.valid)++missed_slots;
         ++too_late;return false;
     }
@@ -731,6 +886,11 @@ bool retire_price(Frame& f,bool first,P state,P good,P num,P den,I& v) noexcept 
     if(!current_ctx.load(state,false) || !current_ctx.prices(good,f.delta,f.delta+0x50,value) ||
        std::memcmp(&value,&f.items[i].price,sizeof(value)) || !current(f.epoch)){
         ++stale;return f.order.stop();
+    }
+    if(!full_answer){
+        if(first){++mirror_before;++first_ready;}
+        else ++mirror_after;
+        return true;
     }
     if(route.predicted)++used_early;
     if(route.from_list)++prefetch_hits;
@@ -837,7 +997,8 @@ bool prepare(Byte* base,bool selected) noexcept {
         }
         value=parsed;return true;
     };
-    if(!option(L"V3PERF_ORDERED_DEPTH",horizon) || !valid_depth(horizon) ||
+    if(!option(L"V3PERF_ORDERED_PIPELINE",pipeline) || pipeline>4 || (pipeline && !predict()) ||
+       !option(L"V3PERF_ORDERED_DEPTH",horizon) || !valid_depth(horizon) ||
        !option(L"V3PERF_ORDERED_STREAMS",stream_count) || !valid_lanes(stream_count) ||
        (horizon && !predict()) || (mode==Mode::cpu && stream_count!=3))return false;
     if(!QueryPerformanceFrequency(&frequency) || frequency.QuadPart<=0)return false;
@@ -927,7 +1088,9 @@ std::size_t summary(char* buf,std::size_t cap) noexcept {
         "countries=%llu states=%llu prefetch_sent=%llu prefetch_used=%llu h2d=%llu "
         "depth=%u streams=%u pools=%llu candidates=%llu ahead=%llu visited=%llu forecasts_cross=%llu "
         "sent_cross=%llu used_cross=%llu first_cross=%llu first_ready=%llu first_total=%llu "
-        "conflicts=%llu no_slot=%llu saturated=%llu\n",
+        "conflicts=%llu no_slot=%llu saturated=%llu pipeline=%u warm_prices=%llu warm_needs=%llu "
+        "refs=%llu delta_only=%llu dense=%llu mirror_before=%llu mirror_after=%llu refreshed=%llu "
+        "rebase_hits=%llu delta_hits=%llu urgent=%llu mixed=%llu edits=%llu patches=%llu\n",
         unsigned(mode),error.load(),scores.load(),frames.load(),vectors.load(),decoded.load(),multi.load(),
         invalid.load(),empty.load(),duplicates.load(),reentered.load(),forecasts.load(),predicted.load(),
         right.load(),wrong.load(),used_early.load(),trained.load(),skipped.load(),enqueued.load(),computed.load(),
@@ -939,12 +1102,15 @@ std::size_t summary(char* buf,std::size_t cap) noexcept {
         prefetched.load(),prefetch_hits.load(),upload_bytes.load(),horizon,stream_count,
         windows.load(),candidates.load(),max_ahead.load(),visited.load(),predictions.load(),
         cross_sent.load(),cross_used.load(),cross_first.load(),first_ready.load(),first_total.load(),
-        conflicts.load(),missed_slots.load(),saturated.load());
+        conflicts.load(),missed_slots.load(),saturated.load(),pipeline,warm_prices.load(),warm_needs.load(),
+        refs.load(),delta_only.load(),dense_bytes.load(),mirror_before.load(),mirror_after.load(),
+        refreshed.load(),rebase_hits.load(),delta_hits.load(),priority_sent.load(),priority_mixed.load(),
+        edits.load(),patched.load());
     return n>0 && size_t(n)<cap ? size_t(n):0;
 }
 void report() noexcept {
     if(metrics==INVALID_HANDLE_VALUE)return;
-    char line[1536];
+    char line[2048];
     auto n=std::snprintf(line,sizeof(line),"pid=%lu ms=%llu epoch=%llu active=%u ",
                         GetCurrentProcessId(),GetTickCount64(),session_reset::generation(),unsigned(enabled.load()));
     if(n<=0 || size_t(n)>=sizeof(line))return;

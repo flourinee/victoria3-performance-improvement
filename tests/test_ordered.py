@@ -175,3 +175,41 @@ class OrderedTests(unittest.TestCase):
             with patch('ordered_sweep.patches.pairing'), patch('ordered_sweep.patches.enabled_run', changed):
                 with self.assertRaisesRegex(ValueError, 'simulation'):
                     sweep(builds, [a, b])
+
+    @patch('v3.psutil.Popen')
+    @patch('v3.check_game')
+    def test_pipeline_launch(self, _, start):
+        opts = dict(test_args=['-handsoff'], trace=Path('engine.csv'))
+        key = 'V3PERF_ORDERED_PIPELINE'
+        with patch.dict(v3.os.environ, {key: '4'}):
+            v3.launch(v3.EXE)
+            self.assertNotIn(key, start.call_args.kwargs['env'])
+        for i, name in enumerate(v3.PIPELINES):
+            v3.launch(v3.EXE, **opts, ordered_batch='verify', ordered_pipeline=name)
+            self.assertEqual(start.call_args.kwargs['env'][key], str(i))
+        for mode, name in [(None, 'resident'), ('eager', 'hybrid'), ('cpu', 'forecast'), ('gpu', 'other')]:
+            with self.assertRaises(ValueError):
+                v3.launch(v3.EXE, **opts, ordered_batch=mode, ordered_pipeline=name)
+
+    def test_pipeline_evidence(self):
+        from ordered_stats import validate_split, EXTRA
+        c = dict.fromkeys(EXTRA, 0)
+        c.update(refs=4, warm_needs=2, warm_prices=4, patches=2, delta_only=2, dense=1234, queued=6,
+                 right=5, refreshed=3, rebase_hits=2, delta_hits=6, first_total=10, first_ready=6,
+                 urgent=4, mixed=1, mirror_before=3, mirror_after=2)
+        validate_split(c, 4)
+        for phase, changes in [(4, dict(patches=0)), (4, dict(warm_needs=5)), (4, dict(rebase_hits=9)),
+                               (4, dict(urgent=0)), (4, dict(mirror_before=7)), (3, {}), (0, {})]:
+            with self.assertRaises(ValueError):
+                validate_split(c | changes, phase)
+
+    def test_pipeline_order(self):
+        from ordered_sweep import paired
+        a = dict(depth=64, streams=4, pipeline='plain', elapsed_ns=120, timely=0.08)
+        b = a | dict(pipeline='resident', elapsed_ns=100, timely=0.10)
+        result = paired([b, a, a, b], 'baab', pipelines=True)
+        self.assertAlmostEqual(result['speedup'], 1.2)
+        self.assertAlmostEqual(result['delta_pp'], 2)
+        for bad in (b | dict(pipeline='forecast'), b | dict(depth=32), b | dict(streams=3)):
+            with self.assertRaises(ValueError):
+                paired([a, b, bad, a], 'abba', pipelines=True)

@@ -62,8 +62,35 @@ int main(){
     assert(d.init(0) && api.init(d,false));
     Stream a(d,api),b(d,api),e(d,api);
     Stream* channels[]={&a,&b,&e};
-    for(auto* s:channels)assert(s->init());
+    assert(a.init(false) && b.init(true) && e.init(true,true));
     std::mt19937_64 rng(0x167f6b0);
+    // Identical prices collide here by design (the bucket excludes the
+    // default order). A second batch should still see the first price.
+    for(auto* s:channels){
+        auto& t=s->keys[0];
+        t=items[1];t.demand.count=1;t.demand.rows[0].input.count=2;
+        t.demand.limit=100000;
+        s->keys[1]=t;
+        ++s->keys[1].price.extra[0].num;
+        assert(s->submit(2,1) && s->poll(true)==2);
+        for(unsigned i=0;i<2;++i){
+            const auto expected=compute(s->keys[i]);
+            assert(!std::memcmp(&expected,s->results+i,sizeof(expected)));
+        }
+        t.price.extra[1].num=123456;
+        t.demand.rows[0].input.rows[1].target=1;
+        t.demand.rows[0].input.rows[1].delta=-31000;
+        assert(s->submit(1,1) && s->poll(true)==1);
+        const auto expected=compute(t);
+        assert(!std::memcmp(&expected,s->results,sizeof(expected)));
+        if(s->directory){
+            assert(s->directory->delta_only==1 && s->directory->warm_needs==1);
+            assert(s->upload<sizeof(ordered::Header));
+        }
+        assert(s->submit(1,2) && s->poll(true)==1);
+        assert(!s->directory || !s->directory->delta_only);
+        assert(!std::memcmp(&expected,s->results,sizeof(expected)));
+    }
     for(unsigned round=0;round<96;++round){
         for(auto* s:channels){
             unsigned n=round==0?batch_size:unsigned(rng()%batch_size)+1;
@@ -93,6 +120,28 @@ int main(){
             for(unsigned j=0;j<n;++j){
                 const auto cpu=compute(s->keys[j]);
                 assert(!std::memcmp(&cpu,&s->results[j],sizeof(cpu)));
+                if(s->export_quotes){
+                    auto price=split::quote(split::key(s->keys[j].price));
+                    assert(!std::memcmp(&price,s->quotes()+j,sizeof(price)));
+                }
+            }
+            if(s->directory){
+                for(unsigned i=0;i<n;++i){
+                    auto& t=s->keys[i];
+                    t.price.extra[1]={I(rng()),I(rng())};
+                    for(unsigned j=0;j<t.demand.count;++j){
+                        auto& r=t.demand.rows[j].input;
+                        for(unsigned k=0;k<r.count;++k){
+                            r.rows[k].target^=1;
+                            r.rows[k].delta=(rng()%3)?0:I(rng());
+                        }
+                    }
+                }
+                assert(s->submit(n) && s->poll(true)==int(n));
+                for(unsigned j=0;j<n;++j){
+                    const auto expected=compute(s->keys[j]);
+                    assert(!std::memcmp(&expected,s->results+j,sizeof(expected)));
+                }
             }
         }
     }
