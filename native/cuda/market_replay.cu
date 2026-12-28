@@ -1,6 +1,6 @@
 // Optional CUDA shadow evaluation of independent market snapshots.
 // No game imports, native pointers or simulator writes.
-#include "market_hybrid.cuh"
+#include "valuation_sweep.cuh"
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -325,6 +325,73 @@ void hybrid_scenarios(const Request* in, Result* out, const Result* expected, un
     }
 }
 
+// Isolate the submission strategy with the same source requests and known
+// edited rows on each path. Restore original inputs after every alternate pass.
+void sweep_scenarios(const Request* in,Result* out,const Result* expected,unsigned n,int threads){
+    U epoch=1;
+    std::vector<Request> changed(in,in+n);
+    std::vector<unsigned> indices(n);
+    std::vector<Result> oracle(n);
+    std::vector<Resident> cpu(n);
+    std::vector<I> col(n);
+    Hybrid previous(n);
+    previous.bind(in,n,n,epoch);
+    previous.begin(epoch);
+    for(unsigned i=0;i<n;++i){
+        const auto j=indices[i]=i%in[i].count;
+        if(!cpu[i].bind(in[i]))throw std::runtime_error("invalid resident slot");
+        previous.append(i,1u<<j,&in[i].rows[j].delta,1);
+        changed[i].rows[j].delta=I(U(in[i].rows[j].delta)+100000+j);
+        oracle[i]=evaluate(changed[i]);
+    }
+    previous.commit(out,n,threads,epoch);
+    verify(out,expected,n,"sweep base");
+    const auto pattern=previous.pattern();
+    auto start=Clock::now();
+    Sweep sweep(in,indices.data(),n,epoch);
+    const auto bind=std::chrono::duration<double,std::micro>(Clock::now()-start).count();
+    const U expired=epoch+1;
+    try {
+        sweep.run(in,out,n,threads,expired);
+        throw std::runtime_error("stale sweep accepted");
+    } catch(const std::invalid_argument&) {}
+    verify(out,expected,n,"stale publication");
+    std::array<std::vector<double>,4> times;
+    for(unsigned pass=0;pass<18;++pass)for(unsigned pos=0;pos<4;++pos){
+        unsigned k=(pos+pass)%4;
+        for(unsigned side=0;side<2;++side){
+            const Request* src=side ? in : changed.data();
+            const auto us=elapsed([&]{
+                if(k==0)cpu_batch(src,out,int(n),threads);
+                if(k==1){
+                    #pragma omp parallel for schedule(static) num_threads(threads) if(n>=128)
+                    for(int i=0;i<int(n);++i){
+                        unsigned j=indices[i];
+                        out[i]=cpu[i].apply(1u<<j,&src[i].rows[j].delta);
+                    }
+                }
+                if(k==2){
+                    #pragma omp parallel for schedule(static) num_threads(threads) if(n>=128)
+                    for(int i=0;i<int(n);++i)col[i]=src[i].rows[indices[i]].delta;
+                    previous.repeat(pattern,col.data(),n);
+                    previous.commit(out,n,threads,epoch);
+                }
+                if(k==3)sweep.run(src,out,n,threads,epoch);
+            });
+            verify(out,side?expected:oracle.data(),n,"sweep");
+            if(pass>=2)times[k].push_back(us);
+        }
+    }
+    auto median=[](std::vector<double>& samples){
+        std::sort(samples.begin(),samples.end());
+        return (samples[15]+samples[16])/2;
+    };
+    std::printf("sweep n=%u bind_us=%.3f cpu_full_us=%.3f cpu_resident_us=%.3f "
+                "single_us=%.3f graph3_us=%.3f before_bytes=%zu after_bytes=%zu mismatches=0\n",
+                n,bind,median(times[0]),median(times[1]),median(times[2]),median(times[3]),
+                n*(sizeof(I)+sizeof(Result)),n*(sizeof(I)+sizeof(SweepChange)));
+}
+
 int number(const wchar_t* w) {
     const auto text=std::filesystem::path(w).string();
     const char* s=text.c_str();
@@ -378,6 +445,9 @@ int wmain(int argc,wchar_t** argv) try {
     deduplicate(gpu,in.ptr,out.ptr,expected.data(),n,threads);
     scenarios(gpu,in.ptr,out.ptr,expected.data(),n,threads);
     hybrid_scenarios(in.ptr,out.ptr,expected.data(),n,threads);
+    sweep_scenarios(in.ptr,out.ptr,expected.data(),n,threads);
+    if (std::wstring(argv[1])==L"--self-test")
+        for(unsigned m : {49u,1024u,16384u,65536u})valuation_sweep(m,threads);
     return 0;
 } catch(const std::exception& ex) {
     std::fprintf(stderr,"market replay failed: %s\n",ex.what());

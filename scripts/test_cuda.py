@@ -28,6 +28,14 @@ def main():
                     rows = [line for line in output.splitlines() if line.startswith(prefix)]
                     if len(rows) != 1 or not rows[0].endswith('mismatches=0'):
                         raise RuntimeError(f'Missing or failed CPU/GPU test {prefix}')
+            sweeps = [s for s in output.splitlines() if s.startswith('sweep n=')]
+            if len(sweeps) != 1 or not sweeps[0].endswith('mismatches=0'):
+                raise RuntimeError('Missing or failed graph replay')
+            if source == '--self-test':
+                for count in (49, 1024, 16384, 65536):
+                    matches = [s for s in output.splitlines() if s.startswith(f'valuation n={count} ')]
+                    if len(matches) != 1 or not matches[0].endswith('mismatches=0'):
+                        raise RuntimeError('Missing or failed investment replay')
             print(output, end='')
         elif proc.returncode != 1 or error not in diagnostic:
             raise RuntimeError(f'expected {error!r}, got {proc.returncode}: {diagnostic}')

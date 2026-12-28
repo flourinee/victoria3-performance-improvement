@@ -16,6 +16,17 @@ import vram
 QUEUE = str(Path("V3Performance/V3TaskQueue.dll"))
 
 
+BACKEND_PAIRS = {
+    'basis': ('cpu', 'gpu'),
+    'full': ('full-cpu', 'full-gpu'),
+    'pipe': ('full-gpu', 'pipe-gpu'),
+    'graph': ('pipe-gpu', 'graph-gpu'),
+    'auto': ('graph-gpu', 'auto-gpu'),
+    'serial-graph': ('full-gpu', 'graph-gpu'),
+    'serial-auto': ('full-gpu', 'auto-gpu'),
+}
+
+
 def manifest(root, commit):
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise ValueError("Expected a full source revision")
@@ -113,9 +124,9 @@ def series(folders, builds, order="abba", backend_pair=None):
     pairing(builds['main'], builds['candidate'], builds['allow'])
     if not folders or len(folders) % 4 or len({p.resolve() for p in folders}) != len(folders):
         raise ValueError('Expected distinct four-run blocks')
-    if backend_pair not in (None, 'basis', 'full'):
+    if backend_pair is not None and backend_pair not in BACKEND_PAIRS:
         raise ValueError('Unknown backend comparison')
-    prefix = 'full-' if backend_pair == 'full' else ''
+    pair_device = None
     ref = None
     entries = []
     backends = {}
@@ -127,9 +138,15 @@ def series(folders, builds, order="abba", backend_pair=None):
         inputs, stats, errors = enabled_run(folder, 'candidate' if backend_pair else kind, builds)
         live = stats['backend']
         if backend_pair:
-            kind = prefix+('cpu' if kind == 'main' else 'gpu')
+            kind = BACKEND_PAIRS[backend_pair][int(kind == 'candidate')]
             if live.get('backend') != kind:
-                raise ValueError('Expected CPU and GPU on the same candidate build')
+                raise ValueError('Unexpected backend order on the same candidate build')
+            if backend_pair not in ('basis', 'full'):
+                if pair_device is None:
+                    pair_device = live.get('device')
+                if (pair_device is None or live.get('device') != pair_device or
+                        live.get('pop_jobs') or 'post_study' in live or 'scope_study' in live):
+                    raise ValueError('Pipeline comparison requires one device and market-only runs')
         backend = (live.get('backend'), live.get('device'), live.get('pop_jobs', 0), live.get('post_study'), live.get('scope_study'))
         if backends.setdefault(kind, backend) != backend:
             raise ValueError('Changing backend within series')
@@ -174,8 +191,8 @@ def main():
     for order in ('abba', 'baab'):
         block = sub.add_parser(order)
         block.add_argument('manifest', type=Path)
-        block.add_argument('--backend-pair', choices=['basis','full'],
-                           help='Both sides use the candidate DLL. A = CPU, B = CUDA.')
+        block.add_argument('--backend-pair', choices=BACKEND_PAIRS,
+                           help='Use the same candidate DLL and a fixed pair of market backends.')
         block.add_argument('runs', type=Path, nargs='+')
     args = parser.parse_args()
     try:

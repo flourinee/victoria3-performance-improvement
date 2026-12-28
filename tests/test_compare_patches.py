@@ -3,6 +3,7 @@ from pathlib import Path
 import tempfile
 import shutil
 import unittest
+from unittest.mock import patch
 
 import compare
 import compare_patches as cp
@@ -82,6 +83,35 @@ class PatchPairTest(unittest.TestCase):
         csv.write_text(csv.read_text()+',0')
         with self.assertRaises(ValueError):
             self.check()
+
+    def test_pipeline_backend_order_and_device(self):
+        folders = [self.b.with_name(f'pipeline{i}') for i in range(4)]
+        for i, run in enumerate(folders):
+            shutil.copytree(self.b, run)
+            log = run / 'engine.csv'
+            log.write_text(log.read_text().replace(',100,', f',{130+i},', 1))
+        def measure(modes, devices=(0, 0, 0, 0), extra=None, order='abba'):
+            records = [{'backend': mode, 'device': gpu} for mode, gpu in zip(modes, devices)]
+            records[2].update(extra or {})
+            # Keep all four actual fixture and state checks intact.
+            saved = cp.enabled_run
+            def with_backend(folder, kind, builds):
+                self.assertEqual(kind, 'candidate')
+                inputs, stats, errors = saved(folder, kind, builds)
+                stats['backend'] = records[folders.index(folder)]
+                return inputs, stats, errors
+            with patch.object(cp, 'enabled_run', with_backend):
+                return cp.series(folders, self.builds, order, 'graph')
+        modes = ['pipe-gpu', 'graph-gpu', 'graph-gpu', 'pipe-gpu']
+        self.assertEqual(measure(modes)['speedup'], 1)
+        reverse = [modes[1], modes[0], modes[0], modes[1]]
+        self.assertEqual(measure(reverse, order='baab')['speedup'], 1)
+        with self.assertRaises(ValueError):
+            measure(reverse)
+        with self.assertRaises(ValueError):
+            measure(modes, devices=(0, 1, 1, 0))
+        with self.assertRaises(ValueError):
+            measure(modes, extra={'pop_jobs': 1})
 
     def test_abba_requires_distinct_same_input_runs(self):
         a2, b2 = self.a.with_name('repeat-main'), self.b.with_name('repeat-test')

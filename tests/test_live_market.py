@@ -37,6 +37,37 @@ class LiveEvidence(unittest.TestCase):
         records.insert(3, records[2])  # duplicate snapshot in the same Windows clock quantum
         self.artifact.write_text('\n'.join(records))
 
+    def test_pipeline_evidence(self):
+        def write(**patches):
+            lines=[]
+            for i in range(6):
+                values=dict.fromkeys(live_stats.COUNTERS+live_stats.PIPE_COUNTERS,0)
+                values.update(active=1,pid=42,mode=self.meta['live_market'],generation=1,
+                              ms=11000+i*1000,device=0,requests=10*i,misses=6*i,matches=4*i,
+                              applied=4*i,checked=i,published=3*i,items=3*i,batches=i,
+                              refs=10*i,updates=2*i,peak=3,graphs=1,replays=i,
+                              h2d=i*256,d2h=i*128,cold=i*6,error=0,device_hits=i)
+                if i==5:
+                    values.update(patches)
+                lines.append(' '.join(f'{k}={v}' for k,v in values.items()))
+            self.artifact.write_text('\n'.join(lines))
+        self.meta['live_market']='graph-gpu'
+        write()
+        r=live_stats.inspect(self.root,self.meta)
+        self.assertEqual((r['peak_flight'],r['device_hits'],r['replays']),(3,5,5))
+        for field,bad in [('peak',4),('updates',0),('device_hits',0),('replays',0),
+                          ('cpu_items',1),('graphs',0),('refs',-1)]:
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                write(**{field:bad})
+                live_stats.inspect(self.root,self.meta)
+        self.meta['live_market']='pipe-gpu'
+        write()
+        with self.assertRaises(ValueError):
+            live_stats.inspect(self.root,self.meta)
+        for mode in live_stats.PIPE_MODES:
+            with self.assertRaises(ValueError):
+                live_stats.validate_jobs(mode,1)
+
     def test_live(self):
         self.write()
         evidence=live_stats.inspect(self.root,self.meta)

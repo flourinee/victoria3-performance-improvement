@@ -45,6 +45,24 @@ python -B scripts/market_reuse.py .local/cuda/engine.csv.market
 
 ### 工作方式
 
+同一份 `-LiveMarket` 构建可以比较串行提交、三缓冲、CUDA Graphs 与自动分配。使用同一份无 Mod 自选档和隔离的游戏目录。先用对应的旁路参数复核原生结果，再换成计时参数。市场流水线和人口任务单独测试。
+
+| `--live-market` 旁路 | 计时 | 工作线程如何处理订单 |
+|---|---|---|
+| `full-verify` | `full-gpu` | 每批发送完整的有效行，等待流完成 |
+| `pipe-verify` | `pipe-gpu` | 三条流独立保存固定行，每批只补充新行，事件完成后发布 |
+| `graph-verify` | `graph-gpu` | 按传输大小复用上传、更新、计算和回传组成的图 |
+| `auto-verify` | `auto-gpu` | 按批量和平均行数实测两种后端的耗时，保留周期性探测 |
+
+~~~powershell
+python -B scripts/benchmark.py tuned --game-dir "<隔离游戏目录>" --user-dir "<设置目录>" --save "<自选存档>" --live-market graph-verify --market-device 0
+python -B scripts/benchmark.py tuned --game-dir "<隔离游戏目录>" --user-dir "<设置目录>" --save "<自选存档>" --live-market graph-gpu --market-device 0
+~~~
+
+使用 `compare_patches.py abba` 或 `baab` 的同包比较。选 `--backend-pair pipe` 比较 full-gpu 和 pipe-gpu，`graph` 比较 pipe-gpu 和 graph-gpu，`auto` 比较 graph-gpu 和 auto-gpu。也可分别用 `serial-graph`、`serial-auto` 直接和 full-gpu 比较。同一设备、同一候选包、相同输入及有效的 CUDA 记录缺一不可。正式速度比较排除所有 verify 模式。
+
+从 `engine.csv.live` 取计时窗的计数增量。`refs` 是 GPU 批次引用的总行数，`updates` 是其中发送的完整固定行数。`graphs`、`replays` 分别记录首次建图和复用。`peak` 是截至该采样点的最高在途批数。`submit_us` 包含打包与主机提交，`total_us` 统计每个 GPU 批次从打包至主机取回结果的累计时间，多个批次可重叠。自动模式的 `cpu_items`、`cpu_batches` 和 `cpu_us` 单列。用 `device_hits` 区分 GPU 实际命中和其他缓存命中，不能把 `applied` 全部算给 GPU。
+
 - [键与计算](../native/cuda/live_basis.hpp)保存请求内的有效行数、除数、逐行原始订单、州数量、权重、上下界和基价。哈希仅用于选槽，命中必须逐字节匹配有效字段。目标商品属于本次请求，不跨调用保留其指针。目标重复时按本次掩码求和。
 - [游戏线程](../native/cuda/live_market.cpp)只尝试立即获取缓存。未命中时复制数值并标记待算，即刻交回当前 CPU 路径。冲突、越界、缓存未就绪、会话切换或进入联机都不能使用过期结果。热路径不分配堆内存，不等待 CUDA。
 - [独立工作线程](../native/cuda/live_driver.hpp)从 8,192 个槽中分批取出最多 256 个请求，异步传输并执行[定点数内核](../native/cuda/live_basis.cu)。同步仅发生在该线程。驱动或计算错误使本次进程停用实验，继续 CPU 计算。驱动、缓存和线程均由该游戏进程持有，验证结束后退出进程释放资源。
@@ -160,6 +178,13 @@ python -B scripts/benchmark.py tuned --cuda-capture --game-dir "<Victoria 3>" --
 - [回放器](../native/cuda/market_replay.cu) 分开统计 CPU、设备启动和同步、输入已驻留显存的计算及回传、完整往返。使用页锁定内存，单次比较不包含读盘、启动 CUDA 上下文、首次申请缓冲区、游戏对象提取和游戏状态提交。CPU 小于 128 项时用单线程。
 - `unique` 对有效输入字节建立精确索引，哈希冲突仍逐字节比较，输出按原位展开。建表耗时单列。仅同一批次复用。
 - `scenario` 保持每条请求的其余输入不变，仅在首个替代品原订单变化量和该值加 1.00000 两种情景之间切换。每条上行 8 字节，下行 48 字节，包含同步。计算前已准备好初始状态。真实游戏尚未证实能复用同样的批次和输入。
+
+### 分批传输与固定输入复用
+
+- `python -B scripts/test_live.py --capture "<样本>.market"` 会测试三条流，传入第二个 `--capture` 可单独验证另一份样本。每个后端先检查所有六个字段，按 32、128、256 项分批，轮换执行次序，预热 3 轮后取 7 轮中位数。首轮使用不同长度，另测换代和同批槽冲突。`upload`、`download` 是最后一轮实际提交的字节数，包含图的对齐空间。
+- 用 `./scripts/build_cuda.cmd` 和 `python -B scripts/test_cuda.py --capture "<样本>.market"` 测试固定列回放。`sweep` 的每个槽预先指定第 `i % count` 行，交替更新该行的订单并还原，分别比较 CPU 全算、CPU 常驻、单流 GPU 和三段 CUDA Graph。每个方法先预热两轮，随后计时 16 轮更新与还原，取 32 次中位数。计入按行取数、传输、汇合及六字段恢复。每轮逐项比对，绑定与建图耗时另列。
+- `valuation` 使用生成的投资估值输入，固定市场与本地分子、分母的混合结果。只改变两列订单增量，GPU 每项回传一个比值。对照组使用相同的已准备数据。分别测 49、1,024、16,384 和 65,536 个候选，前两轮预热，另 15 轮取中位数。它用于判断传输成本，不能替代游戏中的完整投资评分。
+- 固定输入回放要求生产端能在首个结果被读取前交付整批独立数据。变更行号、发现变化、解析对象及维护外部依赖的成本须在接入时另测。
 
 ## 主线与候选的双补丁验证
 
