@@ -93,7 +93,25 @@ python -B scripts/benchmark.py tuned --game-dir "<隔离游戏目录>" --save "<
 
 先核对 `run.json` 的 `ordered_counters` 和原版模拟摘要、错误多重集。旁路须有两类有效核对、非零差额，两类写回均为零。确认 `error/mismatch/stale/bad_order` 全为零后再跑相应写回模式。比较工具排除旁路、缺少实际写回或计数与模式不符的记录。对照组同样开启 `--vram-stats`。
 
-计数覆盖整个进程，耗时只取预热后 120 天。`prefetch_sent` 仅计州列表入口新入队的商品，`prefetch_used` 是来源于这些槽的消费次数，一件商品可多次消费。`early` 也包括评分入口预测时命中已有结果的次数。两者可能重叠，均不能直接推算省时。`late` 包含未就绪和槽冲突。用 `1 - late / (price + market)` 衡量及时覆盖率。`h2d` 为实际上传字节，按 `queued × 1960` 估算同批输入固定长度的上传量。`device_us` 逐批累加，含打包、排队、传输和回收，各流可重叠。
+`ordered_counters` 覆盖整个进程，耗时只取预热后 120 天。`prefetch_sent` 仅计州列表入口新入队的商品，`prefetch_used` 是来源于这些槽的消费次数，一件商品可多次消费。`early` 也包括评分入口预测时命中已有结果的次数。两者可能重叠，均不能直接推算省时。`late` 包含未就绪和槽冲突。用 `1 - late / (price + market)` 衡量及时覆盖率。`h2d` 为实际上传字节，按 `queued × 1960` 估算同批输入固定长度的上传量。`device_us` 逐批累加，含打包、排队、传输和回收，各流可重叠。
+
+#### 跨候选窗口与并发流
+
+`--ordered-depth` 取 0、8、16、32、64。0 关闭跨候选窗口，保留逐州预取和评分入口预测。非零值只用于 `gpu` 或 `verify`。`--ordered-streams` 取 3、4、6、8，默认 3。流数是允许并行的批次数，预取深度是一次派发中向前查看的候选位置数。超过池长时只看完整个池。固定同一份 `-OrderedBatch` 发布文件，不需要按参数重新编译。
+
+~~~powershell
+python -B scripts/benchmark.py tuned --game-dir "<隔离游戏目录>" --save "<存档副本.v3>" --user-dir "<只读设置来源>" --ordered-batch verify --ordered-depth 64 --ordered-streams 8
+python -B scripts/benchmark.py tuned --game-dir "<隔离游戏目录>" --save "<存档副本.v3>" --user-dir "<只读设置来源>" --ordered-batch gpu --ordered-depth 0 --ordered-streams 3
+python -B scripts/benchmark.py tuned --game-dir "<隔离游戏目录>" --save "<存档副本.v3>" --user-dir "<只读设置来源>" --ordered-batch gpu --ordered-depth 8 --ordered-streams 3
+python -B scripts/ordered_sweep.py "<清单.json>" "<对照目录>" "<实验目录>"
+~~~
+
+先用 `compare_patches.py pin` 生成主线与候选的清单。扫描中的每一组都要匹配清单的候选包。筛选后用 `ordered_sweep.py <清单.json> <B1> <A1> <A2> <B2> --paired baab` 反向验证。A 固定深度 0、3 条流，B 全程使用同一组参数。也支持 `--paired abba`。与上一版或主线比较时用独立构建及对应清单。
+
+- `engine.csv.ordered` 随引擎采样。脚本核查进程、模式、配置、会话代、计数单调性和错误位。取 120 天窗口内首尾采样差，保存至 `run.json` 的 `ordered_window`。采样跨度 `span_ms` 可能短于完整计时，测速仍取原始 tick 端点。
+- `timely` 分母是两次估价和可选市场差额的实际读取次数。`first_timely` 只看每件商品的第一次估价。`no_slot` 是未取得缓存槽的读取，计入 `late`，其他未命中包括结果未就绪、锁忙或票据已过期。
+- `sent_cross` 只计跨候选预取新入队的商品。`used_cross` 计这些结果的全部有效读取，允许同一输入重复读取或供其他候选使用。`first_cross` 只计同一派发内目标候选对该商品的第一次估价命中。采样开始前提交的结果可能在窗内使用。三个数字不能直接相除来估算首次命中概率。
+- `ahead`、`peak` 分别为整个进程最大预取范围和并发批数。`conflicts` 记录池登记冲突和候选计数不符。遇到覆盖缺口检查 `visited` 与 `candidates`，只为已登记的池计算覆盖率。
 
 ### AI 同步后处理、修正值与写入端观察
 

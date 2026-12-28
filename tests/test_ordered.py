@@ -105,3 +105,73 @@ class OrderedTests(unittest.TestCase):
                 trace.write_text('\n'.join(lines))
                 with self.assertRaises(ValueError):
                     ordered_window(folder, meta)
+
+    def test_paired_runs(self):
+        from ordered_sweep import paired
+        a = dict(depth=0, streams=3, timely=0.08, elapsed_ns=105)
+        b = dict(depth=8, streams=4, timely=0.09, elapsed_ns=100)
+        for rows, order in [([a,b,b,a], 'abba'), ([b,a,a,b], 'baab')]:
+            result = paired(rows, order)
+            self.assertAlmostEqual(result['speedup'], 1.05)
+            self.assertAlmostEqual(result['delta_pp'], 1.0)
+        for rows in ([], [a,b], [a,a,a,a], [a,b,a,b], [a,b,b | dict(depth=16),a],
+                     [a,b,b | dict(streams=6),a], [a,b,b,a,b,a,a,b]):
+            with self.assertRaises(ValueError):
+                paired(rows, 'abba')
+
+    def test_config_identity(self):
+        import ordered_stats
+        counts = dict.fromkeys(ordered_stats.SAMPLED, 0)
+        counts.update(mode=3, error=0, bad_order=0, stale=0, mismatch=0, vectors=1,
+                      decoded=3, prices_checked=0, markets_checked=0, prices_used=4, markets_used=2,
+                      price=6, market=3, first_total=3, first_ready=2, late=3, no_slot=1,
+                      batches=1, computed=3, queued=3, h2d=660, depth=32, streams=4,
+                      peak=4, ahead=32, pools=1, candidates=40, visited=40, sent_cross=2)
+        meta = dict(ordered_batch='gpu', ordered_depth=32, ordered_streams=4,
+                    custom_save=True, vram_stats=True, profile='tuned')
+        def check(**changes):
+            counters = ' '.join(f'{k}={v}' for k,v in (counts | changes).items())
+            return ordered_stats.ordered_evidence(dict(meta, ordered_counters='[ordered] '+counters))
+        self.assertEqual(check()['ahead'], 32)
+        for bad in (dict(depth=8), dict(streams=8), dict(peak=7), dict(ahead=40),
+                    dict(visited=39), dict(sent_cross=0), dict(first_ready=5), dict(no_slot=4)):
+            with self.assertRaises(ValueError):
+                check(**bad)
+
+    def test_sweep(self):
+        import json
+        import tempfile
+        from ordered_sweep import sweep
+        with tempfile.TemporaryDirectory() as directory:
+            def run(label, d, s):
+                folder = Path(directory)/label
+                folder.mkdir()
+                for name in ('ticks.csv', 'engine.csv'):
+                    (folder/name).write_text(label)
+                window = dict.fromkeys(('span_ms', 'first_total', 'h2d', 'late', 'no_slot', 'conflicts',
+                                        'first_cross', 'sent_cross', 'used_cross'), 0)
+                window.update(timely=0.12, first_timely=0.11)
+                (folder/'run.json').write_text(json.dumps(dict(ordered_batch='gpu', ordered_depth=d,
+                                                             ordered_streams=s, ordered_window=window)))
+                return folder
+            a, b = run('control', 0, 3), run('lookahead', 16, 4)
+            builds = dict(main={}, candidate=dict(commit='a'*40), allow=[])
+            def valid(folder, kind, pins):
+                self.assertIs(pins, builds)
+                self.assertEqual(kind, 'candidate')
+                stats = dict(intervals=dict(coalesced=0), simulation_sha256='x', state_sha256='y',
+                             elapsed_ns=120 if folder==a else 100)
+                return 'fixture', stats, {}
+            with patch('ordered_sweep.patches.pairing'), patch('ordered_sweep.patches.enabled_run', valid):
+                self.assertAlmostEqual(sweep(builds, [a, b])['summary'][1]['speedup'], 1.2)
+                for folders in ([a], [b], [a, b, a]):
+                    with self.assertRaises(ValueError):
+                        sweep(builds, folders)
+            def changed(folder, kind, pins):
+                config, stats, errors = valid(folder, kind, pins)
+                if folder == b:
+                    stats['simulation_sha256'] = 'other'
+                return config, stats, errors
+            with patch('ordered_sweep.patches.pairing'), patch('ordered_sweep.patches.enabled_run', changed):
+                with self.assertRaisesRegex(ValueError, 'simulation'):
+                    sweep(builds, [a, b])

@@ -52,9 +52,34 @@ def sweep(builds, folders):
                 note='Screening only. Repeat shortlisted configurations in reverse order.')
 
 
+def paired(rows, order):
+    """A is depth 0 / three streams, B must be fixed for the entire series."""
+    if order not in ('abba', 'baab') or not rows or len(rows) % 4:
+        raise ValueError('Expected chronological four-run blocks')
+    a, b, ratios, deltas = (0, 3), None, [], []
+    for i, r in enumerate(rows):
+        setting = (r['depth'], r['streams'])
+        if order[i % 4] == 'b' and b is None:
+            b = setting
+        if b == a or setting != (a if order[i % 4] == 'a' else b):
+            raise ValueError('Changing parameters or incorrect order in paired runs')
+    for i in range(0, len(rows), 2):
+        control, candidate = rows[i:i+2]
+        if order[i % 4] == 'b':
+            control, candidate = candidate, control
+        ratios.append(control['elapsed_ns']/candidate['elapsed_ns'])
+        deltas.append(100*(candidate['timely']-control['timely']))
+    return dict(ratios=ratios, paired_delta_pp=deltas, speedup=statistics.median(ratios),
+                delta_pp=statistics.median(deltas), order=order)
+
+
 if __name__ == '__main__':
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('manifest', type=Path)
     p.add_argument('runs', nargs='+', type=Path)
+    p.add_argument('--paired', choices=('abba', 'baab'))
     a = p.parse_args()
-    print(json.dumps(sweep(json.loads(a.manifest.read_text(encoding='utf-8-sig')), a.runs), indent=2))
+    result = sweep(json.loads(a.manifest.read_text(encoding='utf-8-sig')), a.runs)
+    if a.paired:
+        result['paired'] = paired(result['rows'], a.paired)
+    print(json.dumps(result, indent=2))
