@@ -92,6 +92,9 @@ def enabled_run(folder, kind, builds):
         stats['backend']['scope_study'] = meta['scope_study']
     if 'upstream' in meta:
         stats['backend'].update(upstream=meta['upstream'], upstream_mask=meta['upstream_mask'])
+        stats['backend'].update(upstream_device=meta.get('upstream_device',0),
+                                upstream_copy=meta.get('upstream_copy',False),
+                                uses_mapping=meta['upstream_metrics'].get('uses_mapping'))
         stats['upstream_metrics'] = meta['upstream_metrics']
     if 'ai_schedule' in meta:
         stats['backend']['ai_schedule'] = meta['ai_schedule']
@@ -173,7 +176,8 @@ def series(folders, builds, order="abba", backend_pair=None):
         backend = (live.get('backend'), live.get('device'), live.get('pop_jobs', 0),
                    live.get('post_study'), live.get('scope_study'), live.get('ordered_batch'),
                    live.get('ordered_depth'), live.get('ordered_streams'), live.get('ordered_pipeline'),
-                   live.get('upstream'), live.get('upstream_mask'), live.get('ai_schedule'))
+                   live.get('upstream'), live.get('upstream_mask'), live.get('ai_schedule'),
+                   live.get('upstream_device'), live.get('upstream_copy'), live.get('uses_mapping'))
         if backends.setdefault(kind, backend) != backend:
             raise ValueError('Changing backend within series')
         # Reject accidental re-use even if an archive was copied to another directory.

@@ -63,7 +63,7 @@ def validate_ordered(mode, traced, cuda_capture, live_market, device, jobs, *stu
 def launch(exe, *, tuned=True, test_args=(), trace=None, visible=False, cuda_capture=False,
            live_market=None, market_device=0, pop_jobs=0, post_study=None, producer_window=None, scope_study=None,
            ordered_batch=None, ordered_depth=0, ordered_streams=3, ordered_pipeline='plain',
-           upstream=None, upstream_mask=63, ai_schedule=None):
+           upstream=None, upstream_mask=63, ai_schedule=None, upstream_copy=False):
     if ai_schedule is not None and (not tuned or not test_args or not trace or ai_schedule not in action_batch.MODES
                                     or cuda_capture or live_market or pop_jobs or post_study is not None
                                     or producer_window is not None or scope_study is not None):
@@ -71,7 +71,8 @@ def launch(exe, *, tuned=True, test_args=(), trace=None, visible=False, cuda_cap
     import upstream_stats
     upstream_stats.validate(upstream, upstream_mask, tuned and test_args and trace and
                             not (cuda_capture or live_market or pop_jobs) and
-                            all(x is None for x in (post_study, producer_window, scope_study)))
+                            all(x is None for x in (post_study, producer_window, scope_study)),
+                            market_device, upstream_copy)
     validate_ordered(ordered_batch, tuned and test_args and trace, cuda_capture, live_market,
                      market_device, pop_jobs, post_study, producer_window, scope_study,
                      depth=ordered_depth, streams=ordered_streams, pipeline=ordered_pipeline)
@@ -101,6 +102,8 @@ def launch(exe, *, tuned=True, test_args=(), trace=None, visible=False, cuda_cap
     env.pop('V3PERF_REGION_STOCK', None)
     env.pop('V3PERF_UPSTREAM', None)
     env.pop('V3PERF_UP_MASK', None)
+    env.pop('V3PERF_UP_DEVICE', None)
+    env.pop('V3PERF_UP_COPY', None)
     env.pop('V3PERF_ORDERED_BATCH', None)
     env.pop('V3PERF_ORDERED_DEPTH', None)
     env.pop('V3PERF_ORDERED_PIPELINE', None)
@@ -136,6 +139,9 @@ def launch(exe, *, tuned=True, test_args=(), trace=None, visible=False, cuda_cap
             if upstream is not None:
                 env['V3PERF_UPSTREAM'] = str(upstream_stats.MODES[upstream])
                 env['V3PERF_UP_MASK'] = str(upstream_mask)
+                env['V3PERF_UP_DEVICE'] = str(market_device)
+                if upstream_copy:
+                    env['V3PERF_UP_COPY'] = '1'
             if ordered_batch is not None:
                 env['V3PERF_ORDERED_BATCH'] = str(ORDERED[ordered_batch])
                 env['V3PERF_ORDERED_DEPTH'] = str(ordered_depth)

@@ -30,6 +30,9 @@ static_assert(sizeof(Registers)==128 && offsetof(Registers,sp)==120);
 P base{};
 Mode mode{};
 unsigned selection{};
+unsigned ordinal{};
+bool force_copy{};
+std::atomic<bool> mapped_active{};
 std::atomic<bool> online{};
 std::atomic<int> failure{};
 HANDLE wake{},logfile=INVALID_HANDLE_VALUE;
@@ -61,9 +64,11 @@ struct Slot {
     Output expected,answer;
     unsigned state_ids[pages];
     bool compare{};
+    U issued{};
+    unsigned jobs{};
 };
-constexpr unsigned slots=24;
-Slot queue[slots]{};
+constexpr unsigned slots=max_group;
+alignas(4096) Slot queue[slots]{};
 std::atomic<unsigned> ticket{};
 Slot* claim(U generation,bool scalar=false){
     unsigned start=ticket.fetch_add(1,std::memory_order_relaxed);
@@ -83,61 +88,121 @@ void mismatch(Kind kind){
     ++totals[kind].mismatch;
     failure.store(-10-int(kind));
 }
+U clock_ticks(){
+    LARGE_INTEGER t{};
+    QueryPerformanceCounter(&t);return U(t.QuadPart);
+}
+U frequency{};
+std::atomic<bool> notified{},occupied{};
+A waves{},grouped{},largest{},skipped{},tail_words{},mapped_bytes{};
+A delay[Count]{};
+bool verification(){return mode==Verify || mode==FusedVerify;}
+bool fused(){return mode==FusedVerify || mode==Fused || mode==Gated;}
+void publish(Slot& s){
+    const auto k=s.packet.s.kind;
+    const auto t=(clock_ticks()-s.issued)*1000000000ULL/frequency;
+    const auto old=delay[k].load();
+    delay[k].store(old?(7*old+t)/8:t);
+    if(s.compare){
+        if(live(s.generation)){
+            ++totals[k].compared;
+            if(std::memcmp(s.answer.y,s.expected.y,s.packet.s.outputs()*sizeof(I)))mismatch(k);
+            else if(k>=Growth)replies[k-Growth].publish(s.packet,s.answer,s.generation);
+        }
+        s.phase.store(Free);
+    }else{
+        unsigned running=Running;
+        if(!s.phase.compare_exchange_strong(running,Complete))s.phase.store(Free);
+    }
+}
+
 DWORD WINAPI service(void*){
     Device gpu;
-    if(!gpu.init()){failure.store(gpu.d.error?gpu.d.error:-2);return 1;}
+    Group group;
+    if(!gpu.init(ordinal)){failure.store(gpu.d.error?gpu.d.error:-2);return 1;}
+    if(fused() && !group.init(gpu.d,queue,sizeof(queue),force_copy)){failure.store(-20);return 1;}
+    mapped_active.store(group.mapped!=0);
     online.store(true);
     for(;;){
         if(WaitForSingleObject(wake,INFINITE)!=WAIT_OBJECT_0){failure.store(-3);return 1;}
+        notified.store(false);
+        occupied.store(true);
+        Work wave{};
+        Slot* ready[slots];
+        Slot* ordinary[slots];
+        unsigned n=0,other=0;
         for(auto& s:queue){
             unsigned a=Offered;
             if(!s.phase.compare_exchange_strong(a,Running))continue;
-            auto& p=s.packet;
-            auto& t=totals[p.s.kind];
-            if(live(s.generation)){
-                if(!gpu.run(p,s.answer,s.generation,p.s.kind==Market?s.state_ids:nullptr))
-                    failure.store(gpu.d.error?gpu.d.error:-4);
-                else{
-                    h2d+=gpu.sent;d2h+=gpu.received;
-                    factor_hits.store(gpu.factors.hit);
-                    page_hits.store(gpu.pages_host->hits);
-                    if(s.compare){
-                        ++t.compared;
-                        if(std::memcmp(s.answer.y,s.expected.y,gpu.received))mismatch(p.s.kind);
-                        else if(p.s.kind>=Growth && live(s.generation))
-                            replies[p.s.kind-Growth].publish(p,s.answer,s.generation);
-                    }
-                }
-            }
-            if(s.compare)s.phase.store(Free);
-            else{
-                a=Running;
-                if(!s.phase.compare_exchange_strong(a,Complete))s.phase.store(Free);
-            }
+            auto shape=s.packet.s;
+            if(!live(s.generation)){publish(s);continue;}
+            if(!fused() || !mappable(shape)){ordinary[other++]=&s;continue;}
+            ready[n]=&s;
+            wave.parts[n++]={&s.packet,&s.answer,s.jobs};
+            if(group.mapped)mapped_bytes+=offsetof(Packet,x)+8*(shape.words()+shape.outputs());
         }
+        if(n){
+            // Never reclaim in-flight pages on a failed synchronization.
+            // A failed worker is terminal for this session.
+            if(!group.submit(gpu.d,wave,n,false)){failure.store(-21);return 1;}
+            h2d+=group.sent;d2h+=group.received;
+            ++waves;grouped+=n;
+            if(largest.load()<n)largest.store(n);
+            for(unsigned i=0;i<n;i++)publish(*ready[i]);
+        }
+        for(unsigned i=0;i<other;i++){
+            auto& s=*ordinary[i];
+            auto& p=s.packet;
+            if(live(s.generation) && s.phase.load()!=Cancelled){
+                if(!gpu.run(p,s.answer,s.generation,p.s.kind==Market?s.state_ids:nullptr)){
+                    failure.store(gpu.d.error?gpu.d.error:-4);return 1;
+                }
+                h2d+=gpu.sent;d2h+=gpu.received;
+                factor_hits.store(gpu.factors.hit);
+                page_hits.store(gpu.pages_host->hits);
+            }
+            publish(s);
+        }
+        occupied.store(false);
     }
 }
 void offer(Slot& s,bool verify){
     s.compare=verify;
+    s.jobs=verify || !fused() || !mappable(s.packet.s) ? s.packet.s.jobs():head_size(s.packet.s);
+    s.issued=clock_ticks();
     s.phase.store(Offered);
-    SetEvent(wake);
+    if(!notified.exchange(true))SetEvent(wake);
 }
-// A synchronous native consumer only waits in the explicit GPU trial.
-// Adaptive mode abandons late work and continues at the untouched native code.
-bool receive(Slot& s,Kind kind){
-    offer(s,false);
-    const auto start=GetTickCount64();
+// Ownership stays with the caller until it has applied or declined its local
+// result. Only after that may a late worker reclaim the packet.
+void retire(Slot& s){
+    unsigned state=s.phase.load();
     for(;;){
-        unsigned state=s.phase.load();
-        if(state==Complete)return true;
-        if(!live(s.generation) || GetTickCount64()-start>=(mode==Gpu?40u:1u)){
-            if(state==Offered || state==Running){
-                if(!s.phase.compare_exchange_strong(state,state==Offered?Free:Cancelled))continue;
-                ++totals[kind].timeout;
-                return false;
-            }
+        if(state==Complete || state==Held){s.phase.store(Free);return;}
+        if(state!=Offered && state!=Running)return;
+        if(s.phase.compare_exchange_strong(state,state==Offered?Free:Cancelled))return;
+    }
+}
+bool receive(Slot& s,Kind k){
+    offer(s,false);
+    const auto shape=s.packet.s;
+    const auto until=s.issued+(frequency*(fused()?50:250)+999999)/1000000;
+    if(s.jobs<shape.jobs()){
+        for(unsigned i=shape.jobs();i>s.jobs;--i)
+            calculate(s.packet,nullptr,s.expected,i-1);
+        tail_words+=shape.jobs()-s.jobs;
+    }
+    for(;;){
+        if(s.phase.load()==Complete){
+            if(s.jobs<shape.jobs())
+                std::memcpy(s.answer.y+s.jobs,s.expected.y+s.jobs,(shape.jobs()-s.jobs)*8);
+            return true;
         }
-        SwitchToThread();
+        if(!live(s.generation) || clock_ticks()>=until){
+            ++totals[k].timeout;
+            return false;
+        }
+        _mm_pause();
     }
 }
 struct Matrix {
@@ -372,6 +437,23 @@ bool deliver(Kind k,Matrix& w,const Output& out,Registers& r,bool write){
     return true;
 }
 
+bool admitted(Kind k,Registers& r){
+    if(k==Stats || k>=Growth)return false;
+    U n=0,c=0;
+    if(k==Navy){
+        n=read<unsigned>(P(r.r14),0xe4);
+        c=read<unsigned>(P(r.r14),0x54);
+    }else if(k==Market){
+        n=read<unsigned>(P(r.r15),0x7bc);
+        c=read<unsigned>(P(r.rbx),0x8c);
+    }else{
+        n=read<unsigned>(P(r.rax),0x454);
+        c=256; // upper bound before resolving either goods map
+    }
+    auto recent=delay[k].load();
+    if(!recent)recent=n*c>4096?50000:15000;
+    return admit(k,n,c,recent,occupied.load() || notified.load());
+}
 bool matrix(Kind k,Registers& r,bool after,U epoch){
     auto& w=pending[k];
     auto& t=totals[k];
@@ -389,6 +471,7 @@ bool matrix(Kind k,Registers& r,bool after,U epoch){
     }
     ++t.seen;
     if(w.slot || !live(epoch)){++t.rejected;return false;}
+    if(mode==Gated && !admitted(k,r)){++t.rejected;++skipped;return false;}
     // With only two operands the stats copy is usually more expensive than
     // native SIMD. No packing on the adaptive path.
     if(mode==Adaptive && k==Stats){++t.rejected;return false;}
@@ -403,12 +486,18 @@ bool matrix(Kind k,Registers& r,bool after,U epoch){
     }
     auto shape=s.packet.s;
     t.rows+=shape.rows;t.work+=U(shape.rows)*shape.cols;
-    const bool device=device_worthwhile(shape,mode) && mode!=Verify;
+    bool device=!verification() && (fused() || device_worthwhile(shape,mode));
     if(device){
-        if(!receive(s,k)){w.slot=nullptr;return false;}
+        if(!receive(s,k)){
+            device=false;
+            if(live(epoch)){
+                if(k==Navy)cpu(s.packet,scratch[&s-queue],s.expected);
+                else for(unsigned i=0;i<s.jobs;i++)calculate(s.packet,nullptr,s.expected,i);
+            }
+        }
     }else{
         cpu(s.packet,scratch[&s-queue],s.expected);
-        if(mode==Verify)return false;
+        if(verification())return false;
     }
     const bool apply=live(epoch);
     if(apply){
@@ -417,7 +506,7 @@ bool matrix(Kind k,Registers& r,bool after,U epoch){
         else ++t.cpu;
     }else ++epochs;
     w.slot=nullptr;
-    s.phase.store(Free);
+    retire(s);
     return apply;
 }
 
@@ -466,10 +555,11 @@ bool scalar(Kind k,Registers& r,bool after,U epoch){
         return false;
     }
     if(w.stack || !live(epoch))return false;
+    if(mode==Gated){++skipped;return false;}
     ++t.seen;
     if(w.epoch!=epoch)w.count=0;
     w.epoch=epoch;
-    const bool cache=mode==Verify || mode==Gpu;
+    const bool cache=verification() || mode==Gpu || mode==Fused;
     if(k==Modifier){
         // H is the engine's published lookup result. Never keep a bucket
         // pointer or infer a publication from the node's dirty byte.
@@ -493,7 +583,7 @@ bool scalar(Kind k,Registers& r,bool after,U epoch){
         w.old[0]=read<I>(w.block,56);w.old[1]=read<I>(w.block,64);
     }
     if(w.hit)++t.reuse;
-    if(mode==Verify){w.stack=r.sp;return false;}
+    if(verification()){w.stack=r.sp;return false;}
     if(cache && !w.hit)collect_scalar(k,w,epoch);
     if(!live(epoch))return false;
     if(k==Modifier)r.rdx=U(w.result[0]);
@@ -553,7 +643,10 @@ extern "C" int v3_up_boundary(unsigned k,Registers* frame,unsigned after) noexce
 bool prepare(B* image,bool selected) noexcept{
     wchar_t option[8]{};
     if(!selected || !GetEnvironmentVariableW(L"V3PERF_UPSTREAM",option,8))return true;
-    if(option[0]<L'1' || option[0]>L'4' || option[1])return false;
+    if(option[0]<L'1' || option[0]>L'7' || option[1])return false;
+    LARGE_INTEGER hz{};
+    if(!QueryPerformanceFrequency(&hz) || hz.QuadPart<=0)return false;
+    frequency=U(hz.QuadPart);
     mode=Mode(option[0]-L'0');
     const auto len=GetEnvironmentVariableW(L"V3PERF_UP_MASK",option,8);
     if(!len || len>2)return false;
@@ -562,6 +655,14 @@ bool prepare(B* image,bool selected) noexcept{
         selection=10*selection+unsigned(option[i]-L'0');
     }
     if(!selection || selection>63)return false;
+    if(GetEnvironmentVariableW(L"V3PERF_UP_DEVICE",option,8)){
+        if(option[0]<L'0' || option[0]>L'9' || option[1])return false;
+        ordinal=unsigned(option[0]-L'0');
+    }
+    if(GetEnvironmentVariableW(L"V3PERF_UP_COPY",option,8)){
+        if(option[0]!=L'1' || option[1] || !fused())return false;
+        force_copy=true;
+    }
     for(auto& s:sites)if(std::memcmp(image+s.off,s.bytes,24))return false;
     base=image;
     for(unsigned k=0;k<Count;k++){
@@ -569,7 +670,7 @@ bool prepare(B* image,bool selected) noexcept{
         v3_up_resume[k]=image+resume[k];
         if(MH_CreateHook(image+sites[k].off,reinterpret_cast<void*>(begin[k]),&v3_up_original[k])!=MH_OK)
             return false;
-        if(mode==Verify && MH_CreateHook(image+sites[Count+k].off,
+        if(verification() && MH_CreateHook(image+sites[Count+k].off,
               reinterpret_cast<void*>(end[k]),&v3_up_finish[k])!=MH_OK)return false;
     }
     return true;
@@ -602,8 +703,12 @@ void report() noexcept{
             t.compared.load(),t.mismatch.load(),t.rows.load(),t.work.load(),t.reuse.load(),t.timeout.load());
     }
     if(n<=0 || unsigned(n)>=sizeof(buf)-1)return;
-    n+=std::snprintf(buf+n,sizeof(buf)-n," factor_hits=%llu page_hits=%llu\n",
-                     factor_hits.load(),page_hits.load());
+    n+=std::snprintf(buf+n,sizeof(buf)-n," factor_hits=%llu page_hits=%llu waves=%llu grouped=%llu "
+        "largest=%llu skipped=%llu tail=%llu mapped=%llu market_ns=%llu navy_ns=%llu stats_ns=%llu world_ns=%llu "
+        "ordinal=%u uses_mapping=%u\n",
+        factor_hits.load(),page_hits.load(),waves.load(),grouped.load(),largest.load(),skipped.load(),
+        tail_words.load(),mapped_bytes.load(),delay[0].load(),delay[1].load(),delay[2].load(),delay[3].load(),
+        ordinal,unsigned(mapped_active.load()));
     if(n<=0 || unsigned(n)>=sizeof(buf))return;
     DWORD done{};
     if(!WriteFile(logfile,buf,n,&done,nullptr) || done!=unsigned(n))failure=-5;

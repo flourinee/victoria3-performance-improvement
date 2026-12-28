@@ -70,6 +70,20 @@ extern "C" __global__ void project_market_orders(const mp::Packet* p,const mp::B
 #ifdef V3_ORDERED_BATCH
 #include "upstream.hpp"
 namespace up=v3::upstream;
+// One independent packet per CTA, one dispatch for a wave of already offered
+// slots. Only numeric buffers registered by the worker are device-visible.
+extern "C" __global__ void upstream_group(up::Work wave) {
+    const auto part=wave.parts[blockIdx.x];
+    const auto& p=*part.input;
+    __shared__ up::First factors[up::group_pairs];
+    if(p.s.kind==up::Navy){
+        for(unsigned i=threadIdx.x;i<p.s.keys*p.s.cols;i+=blockDim.x)
+            factors[i]=up::first(p,i);
+        __syncthreads();
+    }
+    for(unsigned i=threadIdx.x;i<part.jobs;i+=blockDim.x)
+        up::calculate(p,factors,*part.output,i);
+}
 extern "C" __global__ void upstream_basis(const up::Packet* p,up::First* basis,up::I* states) {
     const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     if(p->s.kind==up::Market){

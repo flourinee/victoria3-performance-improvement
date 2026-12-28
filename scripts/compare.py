@@ -27,7 +27,7 @@ def conditions(meta):
                 or action_batch.MODES.get(meta['ai_schedule'], 0) & action_batch.VERIFY):
             raise ValueError('Diagnostic run is ineligible for speed comparisons')
         action_batch.validate(meta.get('action_counters'), meta.get('ai_schedule'))
-    if meta.get('upstream') == 'verify':
+    if meta.get('upstream') in ('verify', 'fused-verify'):
         raise ValueError('Upstream verification is not performance evidence')
     if 'ordered_batch' in meta or 'ordered_counters' in meta:
         ordered_evidence(meta)

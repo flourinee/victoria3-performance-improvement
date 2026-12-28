@@ -109,11 +109,37 @@ python -B scripts/benchmark.py tuned @fixture --upstream adaptive --upstream-mas
 `-OrderedBatch -AiSchedule` 同时编译两套实验。CPU 动作周期表与地区过滤沿用 `experiment/ai-region-cost` 的思路和 `87f696b` 的 CPU 实现。仅在原版脚本、无 Mod 的单机固定输入中允许地区筛选。启动和退出均核对脚本哈希。`--ai-schedule region-check-cpu` 保留原判断，`region-cpu` 应用两项优化，`cpu` 只使用动作周期表。部署到隔离目录后可沿用上面的 `$fixture` 参数。
 
 ~~~powershell
+./build.ps1 -OrderedBatch -AiSchedule -Toolchain "<UCRT64 bin>"
+# 先将新包部署到独立基准目录。下列各行是互相独立的进程。
 python -B scripts/benchmark.py tuned @fixture --ai-schedule region-check-cpu --upstream verify
+python -B scripts/benchmark.py tuned @fixture --upstream gpu --upstream-mask 49
+python -B scripts/benchmark.py tuned @fixture --ai-schedule region-cpu --upstream cpu --upstream-mask 51
 python -B scripts/benchmark.py tuned @fixture --ai-schedule region-cpu
 ~~~
 
 人口增长和消费修正在 `gpu` 档对完整输入和会话代都匹配的就绪结果才写回。未命中时 CPU 当行计算并异步收集数值副本。设备按类型量、州修正量完整匹配常驻槽。不同键撞槽时使用批内临时区。`factor_hits` 统计设备侧基础量引用命中，标量的 `gpu` 才是使用了 GPU 回复的实际行数。`adaptive` 不为标量项等待设备。与其他选项组合时仍须单独核对每个启用项的调用和命中。
+
+### 单卡合批、同步和回退
+
+使用默认 WDDM，不需要切换驱动模式、第二张计算卡、长时间驻留的轮询内核或主机与 GPU 共享的原子门铃。此实现仍由 CUDA 驱动执行，构建目标为 `compute_75`。使用 `--market-device` 指定上游计算设备，单张可见 CUDA 卡通常为 0，务必按实际设备枚举和显存采样确认。普通 CPU 组合不依赖第二张卡。
+
+~~~powershell
+./build.ps1 -OrderedBatch -AiSchedule -Toolchain "<UCRT64 bin>"
+./.local/upstream_driver_test.exe
+./.local/upstream_cost.exe
+# 部署到同一隔离副本后，使用上文定义的 $fixture
+python -B scripts/benchmark.py tuned @fixture --upstream fused-verify --market-device 0
+python -B scripts/benchmark.py tuned @fixture --upstream fused-verify --upstream-mask 15 --upstream-copy --market-device 0
+python -B scripts/benchmark.py tuned @fixture --upstream fused --upstream-mask 15 --market-device 0
+python -B scripts/benchmark.py tuned @fixture --upstream fused --upstream-mask 15 --upstream-copy --market-device 0
+python -B scripts/benchmark.py tuned @fixture --upstream gated --upstream-mask 15 --market-device 0
+~~~
+
+1. `fused-verify` 先按原生结果核对。`fused` 将一次唤醒时收集到的就绪数值任务合在一次发射内，各块独立计算，不为凑满批次等待。最多 24 个槽，输入上限为 4,096 个 64 位数。海军首步中间表限 1,024 项。超出合批上限的任务沿用单包路径。
+2. 合批优先使用可映射的锁页内存。能力检测或映射失败时，或指定 `--upstream-copy` 时，合并到一个连续缓冲区，统一上传和回传。内核只接收数值包和输出区的设备可见地址。时序权属由主机维护，完成同步后才释放数据。
+3. 对相互独立且列数至少为 8 的合批归约，CPU 负责尾部四分之一列，GPU 处理前缀。主机用 QPC 计时，短暂等待中使用处理器暂停指令，约 50 微秒仍未就绪就用 CPU 续算缺少的前缀。操作系统抢占可能延长实测等待。迟到的 GPU 结果不能再提交，设备使用结束之前禁止复用该槽。选择、通知和写回仍依赖原生顺序。
+4. `gated` 在申请工作区和打包之前检查规模和忙碌状态，按任务维护提交至完成的时延指数移动平均。初始值来自本机微基准量级。只有估算 CPU 用时超过时延的 1.3 倍才尝试设备路径。当前两操作数的统计合并和同步标量直接留在主机。门槛是待校准的实验值，不能作为各型号 GPU 的通用阈值。
+5. `waves` 为完成的合批发射数，`grouped` 为其覆盖的请求数，`largest` 为单波最大请求数，`tail` 为 CPU 负责的尾列数，`skipped` 为打包前放弃的次数。`mapped` 是逻辑载荷估计，不能代替 PCIe 流量。各 `*_ns` 字段为最后的时延平滑值。普通整包试验使用独立的 250 微秒限时。计时和取样设置不同于历史版，比较时应固定构建。
 
 ### 投资估价和市场差额的有序批处理
 

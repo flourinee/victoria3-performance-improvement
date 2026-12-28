@@ -92,6 +92,7 @@ if ($OrderedBatch) {
     & .local\upstream_test.exe
     if ($LASTEXITCODE) { throw 'Upstream arithmetic checks failed' }
     Build-Target -I.local -isystem "$env:CUDA_PATH/include" -DV3_DRIVER_TEST native/cuda/upstream_test.cpp -o .local/upstream_driver_test.exe
+    Build-Target -I.local -isystem "$env:CUDA_PATH/include" native/cuda/upstream_cost.cpp -o .local/upstream_cost.exe
     Build-Target -I.local -isystem "$env:CUDA_PATH/include" -I "$mh\include" -c native/cuda/upstream_runtime.cpp -o .local/upstream_runtime.o
     $liveFlags = @('-DV3_ORDERED_BATCH', '.local/ordered_runtime.o', '.local/upstream_runtime.o','native/cuda/upstream_bridge.S')
 }

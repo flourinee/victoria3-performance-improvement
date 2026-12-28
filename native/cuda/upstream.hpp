@@ -19,7 +19,7 @@ constexpr unsigned max_words=32768, max_out=1024, scalar_batch=128;
 constexpr unsigned max_targets=256, max_candidates=256;
 constexpr unsigned pages=2048, stride=128;
 enum Kind:unsigned { Market, Navy, Stats, World, Growth, Modifier, Count };
-enum Mode:unsigned { Off, Verify, Cpu, Gpu, Adaptive };
+enum Mode:unsigned { Off, Verify, Cpu, Gpu, Adaptive, FusedVerify, Fused, Gated };
 UP_HD inline I plus(I a,I b){return I(U(a)+U(b));}
 UP_HD inline I minus(I a,I b){return I(U(a)-U(b));}
 UP_HD inline I scale(I a){return I(U(a)*U(F));}
@@ -79,6 +79,26 @@ struct Shape {
 };
 struct Packet { Shape s; I x[max_words]; };
 struct Output {I y[max_out];};
+constexpr unsigned max_group=24, group_pairs=1024;
+struct Work {
+    struct Part { const Packet* input; Output* output; unsigned jobs; };
+    Part parts[max_group];
+};
+static_assert(sizeof(Work)<=1024);
+inline bool mappable(Shape s){
+    return s.words() && s.words()<=4096 && (s.kind!=Navy || s.cols*s.keys<=group_pairs);
+}
+inline unsigned head_size(Shape s){
+    // Numeric columns are independent. Never divide an ordered choice or a growth row.
+    const unsigned n=s.jobs();
+    return s.kind==Navy || s.kind>=Growth || n<8 ? n:n-n/4;
+}
+inline bool admit(Kind k,U rows,U cols,U nanoseconds,bool busy){
+    if(busy || !cols || !rows || cols>max_out || rows>max_words || k>=Growth)return false;
+    // Conservative packing-free estimates, in ns, from the headless cost probe.
+    const U cpu_ns=k==Navy ? 8*rows*cols : (k==World ? rows*cols/2 : rows*cols);
+    return cpu_ns>nanoseconds+nanoseconds*3/10;
+}
 static_assert(offsetof(Packet,x)==16 && scalar_batch*6<=max_out);
 inline bool valid(const Packet& p){
     const auto s=p.s;

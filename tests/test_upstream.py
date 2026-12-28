@@ -20,6 +20,13 @@ class Upstream(unittest.TestCase):
                 us.validate(*args)
         with self.assertRaises(ValueError):
             compare.conditions({'upstream': 'verify'})
+        with self.assertRaises(ValueError):
+            compare.conditions({'upstream': 'fused-verify'})
+        us.validate('fused', 15, True, 1, True)
+        with self.assertRaises(ValueError):
+            us.validate('fused', 15, True, 10, True)
+        with self.assertRaises(ValueError):
+            us.validate('gpu', 15, True, 0, True)
 
     def test_counters(self):
         meta = dict(profile='tuned', pid=4, upstream='cpu', upstream_mask=3)

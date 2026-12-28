@@ -409,14 +409,15 @@ def replay(profile, navy_copy=False, *, vulkan=False, late=False, war=None, year
            live_market=None, market_device=0, vram_stats=False, min_free_vram_mib=6144,
            pop_jobs=0, post_study=None, producer_window=None, scope_study=None, ordered_batch=None,
            ordered_depth=0, ordered_streams=3, ordered_pipeline='plain', upstream=None, upstream_mask=63,
-           ai_schedule=None):
+           ai_schedule=None, upstream_copy=False):
     if ai_schedule is not None and (profile != 'tuned' or save is None or ai_schedule not in action_batch.MODES
                                     or cuda_capture or live_market or pop_jobs or post_study is not None
                                     or producer_window is not None or scope_study is not None):
         raise ValueError('AI schedule requires an explicit tuned custom-save run')
     upstream_stats.validate(upstream, upstream_mask, profile == 'tuned' and save is not None and
                             not (cuda_capture or live_market or pop_jobs) and
-                            all(x is None for x in (post_study, producer_window, scope_study)))
+                            all(x is None for x in (post_study, producer_window, scope_study)),
+                            market_device, upstream_copy)
     if upstream is not None:
         vram_stats = True
     validate_ordered(ordered_batch, profile == 'tuned' and save is not None, cuda_capture, live_market,
@@ -472,7 +473,8 @@ def replay(profile, navy_copy=False, *, vulkan=False, late=False, war=None, year
             action_batch.check_scripts(exe, content)
         meta['ai_schedule'] = ai_schedule
     if upstream is not None:
-        meta.update(upstream=upstream, upstream_mask=upstream_mask)
+        meta.update(upstream=upstream, upstream_mask=upstream_mask,
+                    upstream_device=market_device, upstream_copy=upstream_copy)
     if ordered_batch is not None:
         meta.update(ordered_batch=ordered_batch, ordered_depth=ordered_depth, ordered_streams=ordered_streams,
                     ordered_pipeline=ordered_pipeline, ordered_routing=1)
@@ -651,7 +653,9 @@ def run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing):
             meta['adapters'] = vram.adapters()
         game = launch(exe, tuned=tuned, test_args=args, trace=folder / 'engine.csv',
                       visible=meta['visible'], cuda_capture=meta.get('cuda_capture', False),
-                      live_market=meta.get('live_market'), market_device=meta.get('market_device', 0),
+                      live_market=meta.get('live_market'),
+                      market_device=meta.get('upstream_device', meta.get('market_device', 0)),
+                      upstream_copy=meta.get('upstream_copy', False),
                       pop_jobs=meta.get('pop_jobs', 0), post_study=meta.get('post_study'),
                       producer_window=meta.get('producer_window'), scope_study=meta.get('scope_study'),
                       ordered_batch=meta.get('ordered_batch'), ordered_depth=meta.get('ordered_depth', 0),
@@ -766,6 +770,7 @@ if __name__ == '__main__':
     parser.add_argument('--ai-schedule', choices=action_batch.MODES,
                         help='仅 -AiSchedule 单机实验包，可搭配上游数值实验')
     parser.add_argument('--upstream', choices=upstream_stats.MODES, help='仅 -OrderedBatch，选择上游实验后端')
+    parser.add_argument('--upstream-copy', action='store_true', help='合批时强制用普通显存传输')
     parser.add_argument('--upstream-mask', type=int, default=63,
                         help='市场 1、海军 2、人口统计 4、世界市场 8、增长 16、消费修正 32')
     parser.add_argument('--ordered-pipeline', choices=PIPELINES, default='plain',
@@ -783,7 +788,8 @@ if __name__ == '__main__':
     study.add_argument('--producer-window', choices=['clock','values'],
                        help='仅 -ProducerWindow。记录投资评分的订单写入与读取，禁止作为测速依据')
     parser.add_argument('--live-market', choices=live_stats.MODES, help='单机市场实验，需 -LiveMarket 构建')
-    parser.add_argument('--market-device', type=int, choices=range(10), default=0)
+    parser.add_argument('--market-device', type=int, choices=range(10), default=0,
+                        help='上游或市场实验的 CUDA 设备序号，单卡为 0')
     parser.add_argument('--pop-jobs', type=int, choices=range(8), default=0,
                         help='仅 full-gpu/full-verify，按位相加。1 职业资格，2 迁移份额，4 政治运动支持度')
     parser.add_argument('--vram-stats', action='store_true', help='记录本进程各适配器的独立与共享显存')

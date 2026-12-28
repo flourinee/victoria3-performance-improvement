@@ -19,6 +19,34 @@ First basis[max_words];
 unsigned batches{};
 #ifdef V3_DRIVER_TEST
 Device gpu;
+struct Fixture {Packet p;Output result;};
+alignas(4096) Fixture batch[max_group];
+void groups(bool force_copy){
+    Group map;
+    assert(map.init(gpu.d,batch,sizeof batch,force_copy));
+    if(force_copy)assert(!map.mapped);
+    Work w{};
+    for(unsigned i=0;i<max_group;i++){
+        auto& b=batch[i];
+        b.p.s=i%3==0?Shape{Stats,2,72,0}:i%3==1?Shape{Modifier,scalar_batch,0,0}:Shape{Navy,5,9,2};
+        for(unsigned j=0;j<b.p.s.words();j++)b.p.x[j]=I((i+1)*(j+1))*F;
+        if(b.p.s.kind==Navy){
+            for(unsigned j=0;j<5;j++)b.p.x[19+3*j]=j%2;
+        }
+        w.parts[i]={&b.p,&b.result,head_size(b.p.s)};
+        assert(w.parts[i].input && w.parts[i].output && valid(b.p));
+    }
+    assert(!map.address(&p));
+    for(bool poll:{false,true}){
+        for(auto& b:batch)std::memset(&b.result,0,sizeof(Output));
+        assert(map.submit(gpu.d,w,max_group,poll));
+        for(auto& b:batch){
+            assert(cpu(b.p,basis,cpu_out));
+            assert(!std::memcmp(b.result.y,cpu_out.y,8*head_size(b.p.s)));
+            if(b.p.s.kind==Stats)assert(b.result.y[54]==0);
+        }
+    }
+}
 #endif
 void check(){
     assert(valid(p) && cpu(p,basis,cpu_out));
@@ -32,6 +60,7 @@ void check(){
 int main(){
 #ifdef V3_DRIVER_TEST
     if(!gpu.init()){std::printf("CUDA initialization failed %d\n",gpu.d.error);return 1;}
+    groups(false);groups(true);
 #else
     (void)gpu_out;
 #endif
@@ -64,6 +93,11 @@ int main(){
     factors.pack(p,wire,2);
     assert(wire.x[1]!=wire.x[3] && wire.s.keys>=1);
     assert(!device_worthwhile({Navy,3,2,0},Adaptive));
+    assert(head_size({Stats,2,72,0})==54);
+    assert(head_size({Navy,64,16,4})==64);
+    assert(mappable({Stats,2,72,0}) && !mappable({World,302,108,0}));
+    assert(!admit(Stats,2,72,10000,false) && !admit(Navy,128,128,1000,true));
+    assert(admit(Navy,128,128,15000,false));
     p.s={Market,3,4,0};
     unsigned ids[]={99,1,12};
     for(unsigned i=0;i<12;i++)p.x[i]=i;
