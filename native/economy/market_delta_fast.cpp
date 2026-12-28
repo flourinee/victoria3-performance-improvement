@@ -5,6 +5,9 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#ifdef V3_PRODUCER_WINDOW
+#include "../cuda/producer_window.hpp"
+#endif
 #include "market_delta_fast.hpp"
 #ifdef V3_LIVE_MARKET
 #include "../cuda/live_market.hpp"
@@ -110,6 +113,9 @@ NeedDeltaOut* WINAPI on_10434d0(NeedDeltaOut* out,
         mp_flag = 0;
     }
     if (gate_10434d0(mp_flag, ret_rva, out, good, need, delta, orig, state_s)) {
+#ifdef V3_PRODUCER_WINDOW
+        if (!mp_flag) producer_window::leaf(delta);
+#endif
         unsigned char** const mgr_pp = fn_7d0400();
         const unsigned char* const mgr = mgr_pp ? *mgr_pp : nullptr;
         const std::int64_t global_div = __atomic_load_n(

@@ -1,5 +1,6 @@
 param([switch]$TaskTiming, [string]$Toolchain = $env:V3_TOOLCHAIN,
-      [switch]$PostStudy, [switch]$QueueRuns, [switch]$QueueRanges, [switch]$LiveMarket)
+      [switch]$QueueRuns, [switch]$QueueRanges, [switch]$LiveMarket,
+      [switch]$PostStudy, [switch]$ProducerWindow)
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
 if (-not $Toolchain -and (Test-Path -LiteralPath '.local\toolchain.txt')) {
@@ -33,6 +34,15 @@ foreach ($source in 'buffer', 'hook', 'trampoline', 'hde\hde64') {
 $traceFlags = @()
 $traceSource = @()
 $postFlags = @()
+if ($ProducerWindow) {
+    if ($TaskTiming -or $QueueRuns -or $QueueRanges -or $LiveMarket -or $PostStudy) {
+        throw 'Build ProducerWindow separately'
+    }
+    $postFlags = @('-DV3_PRODUCER_WINDOW','native/cuda/producer_window.cpp')
+    Build-Target native/cuda/producer_window_test.cpp -o .local/producer_window_test.exe
+    & .local\producer_window_test.exe
+    if ($LASTEXITCODE) { throw 'Producer window tests failed' }
+}
 if ($PostStudy) {
     if ($TaskTiming -or $QueueRuns -or $QueueRanges -or $LiveMarket) { throw 'Build PostStudy separately' }
     $postFlags = @('-DV3_POST_STUDY','native/ai/post_study.cpp')

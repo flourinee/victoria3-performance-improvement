@@ -403,7 +403,12 @@ def prepare_custom(save, user_dir, folder):
 def replay(profile, navy_copy=False, *, vulkan=False, late=False, war=None, year=None,
            game_dir=None, save=None, user_dir=None, visible=False, cuda_capture=False,
            live_market=None, market_device=0, vram_stats=False, min_free_vram_mib=6144,
-           pop_jobs=0):
+           pop_jobs=0, post_study=None, producer_window=None):
+    if post_study is not None or producer_window is not None:
+        if (profile != 'tuned' or save is None or cuda_capture or live_market or
+                (post_study is not None and producer_window is not None)):
+            raise ValueError('Study requires a separate tuned custom-save run')
+        vram_stats = True
     live_stats.validate_jobs(live_market, pop_jobs)
     preparing = profile == 'seed1914'
     tuned = profile not in ('base', 'seed1914')
@@ -438,6 +443,10 @@ def replay(profile, navy_copy=False, *, vulkan=False, late=False, war=None, year
         meta['mods_sha256'] = mod_digest(content)
     if cuda_capture:
         meta['cuda_capture'] = True
+    if post_study is not None:
+        meta['post_study'] = post_study
+    if producer_window is not None:
+        meta['producer_window'] = producer_window
     if live_market:
         meta.update(live_market=live_market, market_device=market_device, pop_jobs=pop_jobs)
     if live_market or vram_stats:
@@ -503,7 +512,7 @@ def session_log_snapshot(paths):
     return snapshot
 
 
-def session_evidence(snapshot, pid):
+def runtime_records(snapshot, pid):
     """Check only new runtime session records for this process."""
     for path, before in snapshot.items():
         try:
@@ -518,9 +527,24 @@ def session_evidence(snapshot, pid):
             data = stream.read().decode('utf8', errors='replace')
         for record in re.split(r'(?m)^=====', data):
             lines = set(record.splitlines())
-            if {f'pid={pid}', 'stage=runtime', 'reason=session_active'} <= lines:
-                return True
-    return False
+            if {f'pid={pid}', 'stage=runtime'} <= lines:
+                yield lines
+
+
+def session_evidence(snapshot, pid):
+    return any('reason=session_active' in lines for lines in runtime_records(snapshot,pid))
+
+
+def study_evidence(snapshot, pid, meta):
+    if 'post_study' in meta:
+        prefix = f"[post_study] mask={meta['post_study']} "
+    else:
+        prefix = f"[producer_window] values={int(meta['producer_window']=='values')} "
+    rows = [s for lines in runtime_records(snapshot,pid) if 'reason=session_exit' in lines
+            for s in lines if s.startswith(prefix)]
+    if len(rows) != 1:
+        raise ValueError('Missing matching study counters from the selected build')
+    return rows[0]
 
 
 def run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing):
@@ -550,7 +574,8 @@ def run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing):
         game = launch(exe, tuned=tuned, test_args=args, trace=folder / 'engine.csv',
                       visible=meta['visible'], cuda_capture=meta.get('cuda_capture', False),
                       live_market=meta.get('live_market'), market_device=meta.get('market_device', 0),
-                      pop_jobs=meta.get('pop_jobs', 0))
+                      pop_jobs=meta.get('pop_jobs', 0), post_study=meta.get('post_study'),
+                      producer_window=meta.get('producer_window'))
         meta.update(pid=game.pid, exit_code=None, error_log_sha256=[])
         print(folder, game.pid, flush=True)
         command = game.cmdline()
@@ -595,6 +620,8 @@ def run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing):
             raise RuntimeError('游戏没有生成原生调度记录')
         if meta.get('cuda_capture') and not (folder / 'engine.csv.market').is_file():
             raise RuntimeError('未生成市场样本，请核对 -TaskTiming 构建及输出路径')
+        if 'post_study' in meta or 'producer_window' in meta:
+            meta['study_counters'] = study_evidence(snapshot, game.pid, meta)
         # Only seal a successful run once all post-run checks have passed.
         record_exit(folder, meta, history, exit_code)
     except BaseException as error:
@@ -637,6 +664,11 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('profile', choices=['base', 'tuned'])
     parser.add_argument('--navy-copy', action='store_true')
+    study = parser.add_mutually_exclusive_group()
+    study.add_argument('--post-study', type=int, choices=range(4),
+                       help='仅 -PostStudy。0 对照，1 AI 空桶，2 修正值分块，3 同时开启')
+    study.add_argument('--producer-window', choices=['clock','values'],
+                       help='仅 -ProducerWindow。记录投资评分的订单写入与读取，禁止作为测速依据')
     parser.add_argument('--live-market', choices=live_stats.MODES, help='单机市场实验，需 -LiveMarket 构建')
     parser.add_argument('--market-device', type=int, choices=range(10), default=0)
     parser.add_argument('--pop-jobs', type=int, choices=range(8), default=0,

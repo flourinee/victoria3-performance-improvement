@@ -67,12 +67,14 @@ def enabled_run(folder, kind, builds):
         raise ValueError("Require a rendered, enabled, no-Mod run with worker evidence")
     stats.update(window_times(folder, stats))
     stats['backend'] = live_stats.inspect(folder, meta)
+    if 'post_study' in meta:
+        stats['backend']['post_study'] = meta['post_study']
     if meta.get('vram_stats'):
         stats['vram'] = vram.summary(folder, *live_stats.bounds(folder, meta), meta['adapters'])
         if not all(row['complete'] for row in stats['vram']):
             raise ValueError('Incomplete VRAM series')
         backend = stats['backend']
-        if backend and not backend['backend'].endswith('cpu') and not any(
+        if backend.get('backend') and not backend['backend'].endswith('cpu') and not any(
                 row['adapter'] == backend['device'] and row['dedicated_peak'] for row in stats['vram']):
             raise ValueError('Missing CUDA adapter memory evidence')
     elif stats['backend']:
@@ -124,7 +126,7 @@ def series(folders, builds, order="abba", backend_pair=None):
             kind = prefix+('cpu' if kind == 'main' else 'gpu')
             if live.get('backend') != kind:
                 raise ValueError('Expected CPU and GPU on the same candidate build')
-        backend = (live.get('backend'), live.get('device'), live.get('pop_jobs', 0))
+        backend = (live.get('backend'), live.get('device'), live.get('pop_jobs', 0), live.get('post_study'))
         if backends.setdefault(kind, backend) != backend:
             raise ValueError('Changing backend within series')
         # Reject accidental re-use even if an archive was copied to another directory.

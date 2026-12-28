@@ -53,7 +53,7 @@ def series(runs, manifest):
         identity = (compare.conditions(meta), meta.get('adapters'), stats['simulation_sha256'],
                     stats['renderer'], stats['workers'], stats['dlc'], stats['mounted_dlc'],
                     stats['mods_sha256'], backend.get('backend'), backend.get('device'),
-                    backend.get('pop_jobs', 0))
+                    backend.get('pop_jobs', 0), backend.get('post_study'))
         if reference is None:
             reference = identity
         elif identity != reference:

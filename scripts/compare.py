@@ -18,6 +18,8 @@ def valid_hash(value):
 
 
 def conditions(meta):
+    if meta.get('producer_window') or str(meta.get('study_counters','')).startswith('[producer_window]'):
+        raise ValueError('Producer diagnostics are not performance evidence')
     if str(meta.get('live_market', '')).endswith('verify'):
         raise ValueError('Shadow runs are not performance evidence')
     if meta.get('cuda_capture'):

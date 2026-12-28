@@ -53,6 +53,13 @@ python -B scripts/market_reuse.py .local/cuda/engine.csv.market
 
 在 full-gpu 中，第二版只传输有效行。未就绪时可直接在当前数值副本上完成计算，计入 cold。旁路模式下 cold 也核对全部六个输出。h2d 和 d2h 为累积上行与下行字节，旧版没有这两列时按任务数与固定结构大小估算。设备批次耗时可与游戏线程重叠，不能从整窗耗时中直接相减。
 
+### AI 同步后处理、修正值与写入端观察
+
+两种测试包独立构建。每次安装前保存旧 dist 并按贡献指南卸载。游戏进程均使用隔离副本、无 Mod 设置、自选档和相同显存采样。普通启动不启用新实验。
+
+- 使用 `./build.ps1 -PostStudy` 编译 CPU 候选。调用 `python -B scripts/benchmark.py tuned --save "<存档>" --game-dir "<隔离游戏目录>" --user-dir "<无 Mod 设置>" --post-study 0`。保持 DLL 不变，依次将末尾选项设为 0、1、2、3、3、2、1、0。0 为同构建关闭实验，1 仅跳过无待处理项的 AI 散列表，2 仅调整修正值分块，3 同时开启。检查退出记录的掩码、空处理数和转回原函数次数，并用原有 modifier_changes 核对分块触发。
+- 使用 `./build.ps1 -ProducerWindow` 编译观察器。把上述命令的 `--post-study 0` 换为 `--producer-window clock` 和 `--producer-window values`，分别核对间隔及数值。退出摘要写入 run.json 的 study_counters。直方图分为小于 10 微秒、10 至不足 100 微秒和至少 100 微秒。诊断模式不能用于速度比较，未初始化 CUDA 或将数值写回游戏。
+
 ### 人口数值实验
 
 `-LiveMarket` 构建可在完整订单模式下附加 `--pop-jobs`。默认值 0，只计算市场。选择职业资格用 1，迁移份额用 2，政治运动支持度用 4，组合时相加。7 同时启用三者。原版、普通启动、多人游戏、CPU 对照和基础订单模式均不启用人口 CUDA。单机自选档先验证再计时，两个命令各自启动一个进程。

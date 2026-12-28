@@ -39,7 +39,13 @@ def check_game(exe):
 
 
 def launch(exe, *, tuned=True, test_args=(), trace=None, visible=False, cuda_capture=False,
-           live_market=None, market_device=0, pop_jobs=0):
+           live_market=None, market_device=0, pop_jobs=0, post_study=None, producer_window=None):
+    if post_study is not None or producer_window is not None:
+        if (not tuned or not test_args or not trace or cuda_capture or live_market or
+                (post_study is not None and producer_window is not None) or
+                (post_study is not None and (type(post_study) is not int or post_study not in range(4))) or
+                (producer_window is not None and producer_window not in ('clock','values'))):
+            raise ValueError('Invalid single-player probe configuration')
     from live_stats import validate_jobs
     validate_jobs(live_market, pop_jobs)
     if live_market:
@@ -53,6 +59,8 @@ def launch(exe, *, tuned=True, test_args=(), trace=None, visible=False, cuda_cap
     cmd = [str(exe), *test_args]
     env = os.environ.copy()
     env.pop('V3PERF_POP_JOBS', None)
+    env.pop('V3PERF_POST_STUDY', None)
+    env.pop('V3PERF_PRODUCER_WINDOW', None)
     if test_args:
         # Keep benchmark-only changes local to the child process.
         env = {k: v for k, v in env.items() if not k.startswith(('MIMALLOC_', 'V3PERF_'))}
@@ -73,6 +81,10 @@ def launch(exe, *, tuned=True, test_args=(), trace=None, visible=False, cuda_cap
         env['TMP'] = env['TEMP'] = str(LOCAL)
         if tuned and trace:
             env['V3PERF_TEST_TRACE'] = str(trace)
+            if post_study is not None:
+                env['V3PERF_POST_STUDY'] = str(post_study)
+            if producer_window is not None:
+                env['V3PERF_PRODUCER_WINDOW'] = '2' if producer_window == 'values' else '1'
             if cuda_capture:
                 env['V3PERF_CUDA_CAPTURE'] = '1'
             if live_market:
