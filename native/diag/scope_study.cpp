@@ -106,6 +106,7 @@ bool is_default_item(P obj) noexcept {
 }
 
 Count proofs{}, refused[8]{}, neutral_matches{}, empty_missing{}, proof_errors{};
+Count pre_ids{}, pre_types{}, avoided_ids{}, avoided_types{}, neutral_method{};
 P neutral_strategy() {
     const auto mgr=reinterpret_cast<GetMgr>(image+0x7d6410)();
     return mgr && *mgr ? read<P>(*mgr,0xf60) : nullptr;
@@ -126,6 +127,7 @@ unsigned prove_stable(P ai,P neutral) {
     if (count>16 || (count && !ids)) return 3;
     Entry items[16];
     for (U i=0;i<count;++i) {
+        if (audit) ++pre_ids;
         P item=reinterpret_cast<Resolve>(image+0x988fb0)(ids+i);
         if (!item || read<U>(item,8)!=ids[i] || ids[i]==~U(0)) return 4;
         P vt=read<P>(item,0);
@@ -140,6 +142,7 @@ unsigned prove_stable(P ai,P neutral) {
     P fallback=read<P>(image,0x5cab1c0);
     const auto lookup=reinterpret_cast<Find>(image+0x16a9ee0);
     for (U j=0;j<width;++j) {
+        if (audit) ++pre_types;
         P expected=lookup(ai+0xc8,types+j,&fallback);
         const auto match=first_item(items,count,types[j],expected);
         if (match==Match::different) return 6;
@@ -173,7 +176,16 @@ void WINAPI on_sync(P ai,P seed) {
     if (read<int>(image,0x54658c8)!=2 && read<int>(image,0x54658b8)!=1)
         return sync_items(ai,seed);
     P neutral=neutral_strategy();
-    const auto reason=prove_stable(ai,neutral);
+    // The neutral strategy's validity test is still called by the engine.
+    // Only elide that call for a proven side-effect-free stub.
+    P vt=neutral ? read<P>(neutral,0) : nullptr;
+    P test=vt ? read<P>(vt,0) : nullptr;
+    const auto rva=reinterpret_cast<std::uintptr_t>(test)-reinterpret_cast<std::uintptr_t>(image);
+    const bool pure=rva>=0x1000 && rva<=0x456e220 &&
+        (test==image+0x67bfd0 || test==image+0x728600 ||
+         !std::memcmp(test,"\xb0\x01\xc3",3) || !std::memcmp(test,"\x32\xc0\xc3",3));
+    if (audit && rva<0x456e230) neutral_method.store(rva,std::memory_order_relaxed);
+    const auto reason=pure ? prove_stable(ai,neutral) : 1u;
     if (reason==0) {
         ++proofs;
         if (!audit) return;
@@ -196,6 +208,10 @@ void WINAPI on_sync(P ai,P seed) {
     empty+=work.empty;
     pending+=work.pending;
     if (work.types && work.empty+work.matched==work.types) ++synced;
+    if (!reason) {
+        avoided_ids+=work.seen.calls;
+        avoided_types+=work.types;
+    }
     if (!reason && (work.pending || work.seen.different || work.seen.excess))
         ++proof_errors;
 }
@@ -550,6 +566,8 @@ std::size_t summary(char* out,std::size_t cap) noexcept {
     add("[scope_proof] neutral=%llu other=%llu denied=%llu/%llu/%llu/%llu/%llu/%llu/%llu\n",
         neutral_matches.load(),empty_missing.load(),refused[1].load(),refused[2].load(),refused[3].load(),
         refused[4].load(),refused[5].load(),refused[6].load(),refused[7].load());
+    add("[scope_saved] pre_ids=%llu avoided_ids=%llu pre_types=%llu avoided_types=%llu neutral_method=%llx\n",
+        pre_ids.load(),avoided_ids.load(),pre_types.load(),avoided_types.load(),neutral_method.load());
     add("[scope_ai] calls=%llu lookups=%llu repeat=%llu changed=%llu excess=%llu max=%llu "
         "types=%llu matches=%llu defaults=%llu empty=%llu pending=%llu stable=%llu method=%llx\n",
         countries.load(),queries.load(),repeat.load(),different.load(),excess.load(),max_lookups.load(),

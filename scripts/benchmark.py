@@ -541,6 +541,29 @@ def session_evidence(snapshot, pid):
     return any('reason=session_active' in lines for lines in runtime_records(snapshot,pid))
 
 
+def scope_coverage(details):
+    # A dispatch may run work inline on the calling thread. Every item in
+    # the native descriptor must be counted once before interpreting latency.
+    def count(label, key):
+        value=int(details[label][key])
+        if value < 0:
+            raise ValueError('Negative diagnostic count')
+        return value
+    try:
+        for label in ('dispatch','states','markets'):
+            if (count(label,'batches')!=count(label,'seen') or
+                    count(label,'width')!=count(label,'jobs') or
+                    count(label,'overlaps') or count(label,'mismatch')):
+                raise ValueError('Incomplete native dispatch coverage')
+        if (count('supply','rows')!=count('supply','reads') or count('supply','unmatched')
+                or count('ai','excess') or count('ai','changed')
+                or count('marks','duplicate')>count('marks','registrations')
+                or count('marks','already')>count('marks','accepted')):
+            raise ValueError('Inconsistent dispatch or lookup evidence')
+    except (KeyError, TypeError) as exc:
+        raise ValueError('Missing scope counters') from exc
+
+
 def study_evidence(snapshot, pid, meta):
     if 'scope_study' in meta:
         prefix = f"[scope_study] mode={meta['scope_study']} "
@@ -552,6 +575,10 @@ def study_evidence(snapshot, pid, meta):
             for s in lines if s.startswith(prefix)]
     if len(rows) != 1:
         raise ValueError('Missing matching study counters from the selected build')
+    if 'scope_study' in meta:
+        counters = dict(pair.split('=',1) for pair in rows[0].split()[1:])
+        if counters.get('incorrect') != '0' or counters.get('proof_errors') != '0':
+            raise ValueError('Scope consistency failure')
     if meta.get('scope_study') == 4:
         details = {}
         for lines in runtime_records(snapshot, pid):
@@ -561,9 +588,10 @@ def study_evidence(snapshot, pid, meta):
                 if line.startswith('[scope_') and not line.startswith(prefix):
                     label, *fields = line.split()
                     details[label[7:-1]] = dict(x.split('=',1) for x in fields)
-        need = {'ai','marks','dispatch','score','kind1','country','states','markets'}
+        need = {'ai','marks','dispatch','score','kind1','country','states','markets','supply','proof'}
         if not need <= details.keys():
             raise ValueError('Incomplete scope audit')
+        scope_coverage(details)
         meta['scope_details'] = details
     return rows[0]
 

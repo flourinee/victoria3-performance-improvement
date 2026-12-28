@@ -53,16 +53,23 @@ class ProbeTests(unittest.TestCase):
             p = Path(d)/'v3perf_error.log'
             snap = benchmark.session_log_snapshot([p])
             lines = ['=====', 'pid=37', 'stage=runtime', 'reason=session_exit',
-                     '[scope_study] mode=4 direct=17 group_hits=3 incorrect=0']
+                     '[scope_study] mode=4 direct=17 group_hits=3 incorrect=0 proof_errors=0']
             meta = dict(scope_study=4)
             p.write_text('\n'.join(lines))
             with self.assertRaisesRegex(ValueError, 'Incomplete'):
                 benchmark.study_evidence(snap,37,meta)
-            for name in ('ai','marks','dispatch','score','kind1','country','markets','states'):
-                lines.append(f'[scope_{name}] n=11')
+            for name in ('ai','marks','dispatch','score','kind1','country','markets','states','proof','supply'):
+                lines.append(f'[scope_{name}] n=11 batches=3 seen=3 width=10 jobs=10 overlaps=0 '
+                             'mismatch=0 rows=5 reads=5 unmatched=0 excess=0 changed=0 '
+                             'duplicate=1 registrations=3 already=1 accepted=4')
             p.write_text('\n'.join(lines))
             self.assertIn('direct=17',benchmark.study_evidence(snap,37,meta))
             self.assertEqual(meta['scope_details']['country']['n'],'11')
+            for name,key,value in [('states','jobs','11'),('dispatch','overlaps','1'),
+                                   ('supply','reads','4'),('ai','excess','1'),('marks','already','-1')]:
+                with self.subTest(name=name,key=key),self.assertRaises(ValueError):
+                    details=meta['scope_details']
+                    benchmark.scope_coverage({**details,name:{**details[name],key:value}})
             with self.assertRaisesRegex(ValueError,'diagnostics'):
                 compare.conditions(meta)
             with self.assertRaisesRegex(ValueError,'diagnostics'):
