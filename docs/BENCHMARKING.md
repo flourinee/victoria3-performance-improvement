@@ -113,6 +113,31 @@ python -B scripts/ordered_sweep.py "<清单.json>" "<对照目录>" "<实验目�
 - `sent_cross` 只计跨候选预取新入队的商品。`used_cross` 计这些结果的全部有效读取，允许同一输入重复读取或供其他候选使用。`first_cross` 只计同一派发内目标候选对该商品的第一次估价命中。采样开始前提交的结果可能在窗内使用。三个数字不能直接相除来估算首次命中概率。
 - `ahead`、`peak` 分别为整个进程最大预取范围和并发批数。`conflicts` 记录池登记冲突和候选计数不符。遇到覆盖缺口检查 `visited` 与 `candidates`，只为已登记的池计算覆盖率。
 
+#### 市场基础量与订单增量
+
+在同一个 `-OrderedBatch` 包里用 `--ordered-pipeline` 选择阶段。先用 `--ordered-batch verify` 做旁路核对，写回测试使用 `--ordered-batch gpu`。各阶段沿用上一级功能。深度和流数保持一致。
+
+| 阶段 | 增加的工作 |
+|---|---|
+| `plain` | 对照。上传所有有效行，交付完整结果 |
+| `resident` | 独立维护每条流的估价和需求基础量，复用原份额与分母，单独传订单增量 |
+| `forecast` | 按商品匹配历史订单，并使用同州同商品的最近基础量更新预测 |
+| `priority` | 预取与真实补交分队列，优先调度未来候选，按原生顺序交付 |
+| `hybrid` | 将 GPU 计算的基础价格数据同时传回主机，完整结果迟到时尝试用实际订单完成估价 |
+
+~~~powershell
+python -B scripts/benchmark.py tuned --game-dir "<隔离游戏目录>" --save "<存档副本.v3>" --user-dir "<只读设置来源>" --ordered-batch verify --ordered-depth 64 --ordered-streams 4 --ordered-pipeline hybrid
+python -B scripts/ordered_sweep.py "<清单.json>" "<对照目录>" "<实验目录>" --pipelines
+python -B scripts/ordered_sweep.py "<清单.json>" "<B1>" "<A1>" "<A2>" "<B2>" --pipelines --paired baab
+~~~
+
+同包比较需要固定深度、流数及候选包的哈希。A 为 `plain`，B 为某一个固定实验档位。用首尾交换的独立进程抵消部分顺序影响。只看各阶段的最快一次会高估收益。
+
+- `full_ready` 为完整结果及时覆盖率。`timely` 还包含混合估价。`mirror_before` 是直接采用变更前价格的次数，`mirror_after` 是用 GPU 基础量和 CPU 当前订单完成变更后估价的次数。两者均不计入 `full_ready`。
+- `warm_prices`、`warm_needs` 只计跨批沿用的槽第一次被引用，不重复计算批内共享。`delta_only` 只计所有所需槽都来自更早批次且本批尚未引用的商品。同批其他商品仍可携带基础量补丁。`refs` 是需要用到的需求组数，`edits` 是发送的非零增量数。
+- `h2d` 为实际上传量，包含基础量补丁、头和增量。`dense` 按相同任务数和行数估算 `plain` 的上传量。前四档每件回传 24 字节，混合档 48 字节。`d2h` 按完成件数估算，跨采样边界的在途任务可能造成小幅偏差。
+- `rebase_hits` 是更新基础量后在评分入口完全匹配的商品次数，不代表全部及时完成。`urgent` 为预取队列新接收的请求，`mixed` 是同时从两条队列取数的批次，`reordered` 指在较晚提交批次之后才观察到完成的较早批次。核对 `bad_order`、`stale`、`mismatch` 和 `error` 均为零。
+
 ### AI 同步后处理、修正值与写入端观察
 
 两种测试包独立构建。每次安装前保存旧 dist 并按贡献指南卸载。游戏进程均使用隔离副本、无 Mod 设置、自选档和相同显存采样。普通启动不启用新实验。
