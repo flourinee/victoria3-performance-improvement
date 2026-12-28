@@ -29,5 +29,15 @@ int main() {
     assert(p.publish(map,2,true));
     store_pod<U>(map+0x28,0);
     assert(!p.sample.matches(map));
+    assert(!p.publish(map,3,false,65537));
+    assert(p.publish(map,3,true,0) && !p.consume(map,3,Probe::produced));
+    assert(p.publish(map,3,true,3));
+    assert(p.consume(map,3,Probe::produced));
+    assert(p.consume(map,3,Probe::priced));
+    // The next price is valid even when the previous candidate skipped market.
+    assert(p.consume(map,3,Probe::produced));
+    assert(p.consume(map,3,Probe::produced));
+    assert(p.consume(map,3,Probe::priced));
+    assert(!p.consume(map,3,Probe::produced));
     assert(p.publish(map,3,false) && !p.consume(map,3,Probe::priced));
 }

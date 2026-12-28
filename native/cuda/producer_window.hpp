@@ -39,24 +39,39 @@ struct Snapshot {
 };
 
 struct Probe {
-    enum Stage { idle, produced, priced } stage{};
+    enum Stage { idle, produced, priced, market_read } stage{};
     std::uintptr_t key{};
     U epoch{};
     I ready{};
+    unsigned remaining{};
+    bool first_price{}, first_market{};
     Snapshot sample{};
-    bool publish(const Byte* map, U generation, bool check) noexcept {
+    bool publish(const Byte* map, U generation, bool check, unsigned width=1) noexcept {
         stage = idle;
-        if (!map || (check && !sample.capture(map))) return false;
+        if (!map || width > 65536 || (check && !sample.capture(map))) return false;
         key = reinterpret_cast<std::uintptr_t>(map);
         epoch = generation;
+        remaining = width;
+        first_price = first_market = true;
         stage = produced;
         return true;
     }
     bool consume(const Byte* map, U generation, Stage expected) noexcept {
-        const bool ok = stage == expected && generation == epoch &&
-                        reinterpret_cast<std::uintptr_t>(map) == key;
-        stage = ok && expected == produced ? priced : idle;
-        return ok;
+        if (stage == idle || generation != epoch || reinterpret_cast<std::uintptr_t>(map) != key) {
+            stage = idle;
+            return false;
+        }
+        if (expected == produced && remaining) {
+            --remaining;
+            stage = priced;
+            return true;
+        }
+        if (expected == priced && stage == priced) {
+            stage = market_read;
+            return true;
+        }
+        stage = idle;
+        return false;
     }
 };
 
