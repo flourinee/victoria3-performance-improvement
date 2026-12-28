@@ -10,7 +10,7 @@ from benchmark import (DAYS, IW1920_MOD_NAME, VC1878_MOD_NAME, custom_plan, fixt
 from benchmark_errors import read_errors
 from benchmark_install import LEGACY_NOTICE, MODULES
 from benchmark_save import read_date
-from ordered_stats import ordered_evidence
+from ordered_stats import ordered_evidence, ordered_window
 from v3 import ALLOCATOR, EXE_HASH, TASK_MODE, digest
 
 
@@ -355,6 +355,11 @@ def custom_mods(folder, debug):
 def inspect_run(folder, meta=None):
     if meta is None:
         meta = json.loads((folder / 'run.json').read_text())
+    if 'ordered_depth' in meta or 'ordered_streams' in meta or (folder/'engine.csv.ordered').exists():
+        if 'ordered_depth' not in meta or 'ordered_streams' not in meta or 'ordered_batch' not in meta:
+            raise ValueError('Undeclared ordered experiment')
+        if ordered_window(folder, meta) != meta.get('ordered_window'):
+            raise ValueError('Ordered sample results changed')
     custom = meta.get('custom_save') is True
     if type(meta.get('exit_code')) is not int or meta['exit_code'] != 0:
         raise ValueError('Game did not exit cleanly')

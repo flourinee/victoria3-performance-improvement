@@ -492,6 +492,9 @@ extern "C" __declspec(dllexport) void WINAPI V3ExtraStats(unsigned long long* ou
 #ifdef V3_LIVE_MARKET
     v3::cuda_market::live::report();
 #endif
+#ifdef V3_ORDERED_BATCH
+    v3::cuda_market::ordered::report();
+#endif
     v3::supply_astar_fast::stats(out + 30);
     v3::pop_set_fast::stats(out + 34);
     v3::queue_eval_fast::stats(out + 38);

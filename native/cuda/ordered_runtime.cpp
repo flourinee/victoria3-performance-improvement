@@ -2,6 +2,9 @@
 #define NOMINMAX
 #include "ordered_runtime.hpp"
 #include "ordered_driver.hpp"
+#include "candidate_window.hpp"
+#include "../population/growth.hpp"
+#include <optional>
 #include "../scheduling/session_reset.hpp"
 #include <MinHook.h>
 #include <atomic>
@@ -32,6 +35,8 @@ std::atomic<bool> enabled{},sleeping{};
 std::atomic<int> error{};
 enum class Mode : unsigned { off, cpu, verify, gpu, eager_verify, eager };
 Mode mode{};
+unsigned horizon{},stream_count=3;
+HANDLE metrics=INVALID_HANDLE_VALUE;
 bool shadow() noexcept {return mode==Mode::verify || mode==Mode::eager_verify;}
 bool predict() noexcept {return mode==Mode::gpu || mode==Mode::verify;}
 using Count=std::atomic<U>;
@@ -41,7 +46,9 @@ Count scores{},frames{},vectors{},decoded{},invalid{},empty{},duplicates{},reent
       value_checks{},value_hits{},demand_checks{},demand_hits{},nonzero{},mismatches{},
       stale{},order_errors{},capture_ticks{},device_ticks{},multi{},
       active_values{},active_demands{},out_of_order{},upload_bytes{},
-      countries{},states{},prefetched{},prefetch_hits{};
+      countries{},states{},prefetched{},prefetch_hits{},
+      windows{},candidates{},max_ahead{},visited{},predictions{},cross_sent{},cross_used{},
+      cross_first{},first_ready{},first_total{},conflicts{},missed_slots{},saturated{};
 LARGE_INTEGER frequency{};
 template<class T> T get(P p,unsigned offset) noexcept {
     return market::load_pod<T>(p+offset);
@@ -153,6 +160,7 @@ struct alignas(64) Cell {
     enum State { vacant, pending, issued, complete } state{};
     U epoch{},stamp{};
     bool from_list{};
+    U origin{};
     Item input{};
     Answer answer{};
 };
@@ -163,12 +171,13 @@ struct Route {
     Ticket ticket{};
     Answer answer{};
     bool valid{},available{},predicted{},from_list{};
+    U origin{};
 };
 
 void notify() noexcept {
     if(sleeping.exchange(false,std::memory_order_acq_rel))SetEvent(wake);
 }
-bool reserve(const Item& item,U epoch,Route& dst,bool& send,bool from_list=false) noexcept {
+bool reserve(const Item& item,U epoch,Route& dst,bool& send,bool from_list=false,U origin=0) noexcept {
     if(mode==Mode::cpu) {
         dst.answer=compute(item);
         dst.valid=dst.available=true;
@@ -192,6 +201,8 @@ bool reserve(const Item& item,U epoch,Route& dst,bool& send,bool from_list=false
         cell.input=item;
         cell.epoch=epoch;
         cell.from_list=from_list;
+        cell.origin=origin;
+        if(origin)++cross_sent;
         if(from_list)++prefetched;
         ++cell.stamp;
         cell.state=Cell::pending;
@@ -202,6 +213,7 @@ bool reserve(const Item& item,U epoch,Route& dst,bool& send,bool from_list=false
     dst.ticket={index,cell.stamp};
     dst.valid=accepted;
     dst.from_list=accepted && cell.from_list;
+    dst.origin=accepted ? cell.origin : 0;
     ReleaseSRWLockExclusive(&cell.lock);
     return accepted;
 }
@@ -276,17 +288,18 @@ DWORD WINAPI worker(void*){
     live::Driver driver;
     live::pipe::Api api;
     if(!driver.init(0) || !api.init(driver,false)){fail(driver.error);return 0;}
-    Stream lanes[]={Stream(driver,api),Stream(driver,api),Stream(driver,api)};
-    Flight flights[3]{};
-    for(auto& s:lanes)if(!s.init()){fail(driver.error);return 0;}
+    std::optional<Stream> lanes[max_lanes];
+    Flight flights[max_lanes]{};
+    for(unsigned k=0;k<stream_count;++k)
+        if(!lanes[k].emplace(driver,api).init()){fail(driver.error);return 0;}
     enabled=true;
     unsigned cursor=0;
     U sequence=0,last=0;
     while(enabled.load(std::memory_order_acquire)){
         unsigned depth=0;
         bool progress=false;
-        for(unsigned k=0;k<3;++k){
-            auto& lane=lanes[k];
+        for(unsigned k=0;k<stream_count;++k){
+            auto& lane=*lanes[k];
             auto& flight=flights[k];
             if(lane.size){
                 const int n=lane.poll(false);
@@ -309,6 +322,7 @@ DWORD WINAPI worker(void*){
             }
         }
         max_count(peak,depth);
+        if(progress && depth==stream_count)++saturated;
         if(progress)continue;
         if(depth){SwitchToThread();continue;}
         sleeping.exchange(true,std::memory_order_acq_rel);
@@ -360,6 +374,165 @@ U make_tag(unsigned id,P type) noexcept {
     key=(key^(key>>30))*0xbf58476d1ce4e5b9ULL;
     return key^(key>>29);
 }
+// Predict from the previous numerical trace of a country and building type.
+// History holds no state, candidate or goods pointers. A tag is only a hint.
+constexpr unsigned trace_rows=2,trace_count=8192;
+struct Trace {
+    SRWLOCK lock{};
+    U key{},epoch{};
+    unsigned n{},seen{};
+    Confidence confidence{};
+    Item items[trace_rows]{};
+};
+Trace traces[trace_count]{};
+struct Visit { U key,token,epoch; bool learned; };
+thread_local Visit* visit{};
+
+void remember(const Frame& f) noexcept {
+    auto* v=visit;
+    if(!v || v->learned || v->epoch!=f.epoch || !f.count)return;
+    v->learned=true;
+    auto& t=traces[v->key&(trace_count-1)];
+    if(!TryAcquireSRWLockExclusive(&t.lock))return;
+    const auto n=f.count<trace_rows ? f.count : trace_rows;
+    if(t.key!=v->key || t.epoch!=v->epoch){
+        t.key=v->key;t.epoch=v->epoch;t.confidence={};t.seen=0;
+    }else{
+        bool same=false;
+        for(unsigned i=0;i<n && i<t.n;++i)
+            if(!std::memcmp(t.items+i,f.items+i,sizeof(Item)))same=true;
+        t.confidence.train(same);
+    }
+    ++t.seen;t.n=n;
+    std::memcpy(t.items,f.items,n*sizeof(Item));
+    ReleaseSRWLockExclusive(&t.lock);
+}
+
+struct Pool {
+    SRWLOCK guard{};
+    P owner{};
+    Horizon cursor;
+    U epoch{},serial{};
+    U keys[max_candidates]{};
+    // Used for identity only until the synchronous join. Never sent to CUDA.
+    P records[max_candidates]{};
+    U token(unsigned i)const noexcept {return serial*max_candidates+i+1;}
+};
+// Each live dispatch owns its slot through the engine join. On a collision
+// the unrelated pool simply runs the ordinary ordered path.
+Pool pools[1024]{};
+Pool& slot(P pool) noexcept {
+    const auto x=reinterpret_cast<std::uintptr_t>(pool);
+    return pools[((x>>4)^(x>>16)^(x>>25))&1023];
+}
+void ahead(const Pool& w,unsigned i,bool& send) noexcept {
+    if(i>=w.cursor.size)return;
+    const U key=w.keys[i];
+    auto& t=traces[key&(trace_count-1)];
+    if(!TryAcquireSRWLockShared(&t.lock))return;
+    if(t.key==key && t.epoch==w.epoch && t.n &&
+       (t.confidence.predict() || (t.seen&15)==0)){
+        ++predictions;
+        for(unsigned j=0;j<t.n;++j){
+            Route hint{};
+            reserve(t.items[j],w.epoch,hint,send,false,w.token(i));
+        }
+    }
+    ReleaseSRWLockShared(&t.lock);
+}
+
+using Dispatch=void(WINAPI*)(const growth::Desc*,P,P,P,P);
+using Candidate=void(WINAPI*)(P,P,P,unsigned,unsigned);
+Dispatch full{},filtered{};
+Candidate candidate{};
+
+template<bool all>
+void WINAPI on_dispatch(const growth::Desc* d,P job,P a,P b,P source) {
+    auto fn=all?full:filtered;
+    const auto epoch=session_reset::generation();
+    if(__builtin_return_address(0)!=image+(all?0x167fffd:0x167ff4c) ||
+       !d || !job || !current(epoch) || d->begin!=0 || d->tag!=1 || d->mode!=2 ||
+       d->grain!=1 || d->end<=0 || unsigned(d->end)>max_candidates)
+        return fn(d,job,a,b,source);
+    const P list=get<P>(job,0),ptr=get<P>(job,8);
+    const P pool=all || !ptr ? ptr : get<P>(ptr,0);
+    const P data=list?get<P>(list,0):nullptr;
+    if(!pool || !data || get<int>(list,12)!=d->end || (all && list!=pool+0x238))
+        return fn(d,job,a,b,source);
+    auto& w=slot(pool);
+    if(!TryAcquireSRWLockExclusive(&w.guard)){
+        ++conflicts;
+        return fn(d,job,a,b,source);
+    }
+    if(w.owner){
+        ReleaseSRWLockExclusive(&w.guard);
+        ++conflicts;
+        return fn(d,job,a,b,source);
+    }
+    struct Leave {
+        Pool& w;
+        ~Leave(){
+            AcquireSRWLockExclusive(&w.guard);
+            for(unsigned i=0;i<w.cursor.size;++i)w.records[i]=nullptr;
+            w.owner=nullptr;
+            ReleaseSRWLockExclusive(&w.guard);
+        }
+    };
+    if(!w.cursor.reset(unsigned(d->end),horizon)){
+        ReleaseSRWLockExclusive(&w.guard);
+        return fn(d,job,a,b,source);
+    }
+    // Snapshot the identities BEFORE the engine starts changing its records.
+    for(unsigned i=0;i<w.cursor.size;++i){
+        auto r=all ? data+144*i : get<P>(data,i*sizeof(P));
+        if(!r || !get<P>(r,16)){
+            for(unsigned j=0;j<i;++j)w.records[j]=nullptr;
+            w.cursor.size=0;
+            ReleaseSRWLockExclusive(&w.guard);
+            return fn(d,job,a,b,source);
+        }
+        w.keys[i]=make_tag(get<unsigned>(r,12),get<P>(r,16));
+        w.records[i]=r;
+    }
+    w.epoch=epoch;w.serial=++windows;
+    candidates+=w.cursor.size;
+    max_count(max_ahead,w.cursor.initial);
+    bool send=false;
+    for(unsigned i=0;i<w.cursor.initial;++i)ahead(w,i,send);
+    w.owner=pool;
+    ReleaseSRWLockExclusive(&w.guard);
+    Leave leave{w};
+    if(send)notify();
+    fn(d,job,a,b,source);
+    if(w.cursor.assigned.load()!=w.cursor.size)++conflicts;
+}
+
+void WINAPI on_candidate(P pool,P context,P record,unsigned flag,unsigned kind) {
+    const auto site=__builtin_return_address(0);
+    struct Restore { Visit* previous; ~Restore(){visit=previous;} } restore{visit};
+    visit=nullptr;
+    if(!pool || !record || (site!=image+0x170c3af && site!=image+0x170c47e &&
+       site!=image+0x16bc7cd && site!=image+0x16bc97e))
+        return candidate(pool,context,record,flag,kind);
+    auto& w=slot(pool);
+    if(!TryAcquireSRWLockShared(&w.guard))
+        return candidate(pool,context,record,flag,kind);
+    unsigned i=w.owner==pool && current(w.epoch) ? 0 : w.cursor.size;
+    while(i<w.cursor.size && w.records[i]!=record)++i;
+    if(i==w.cursor.size){
+        ReleaseSRWLockShared(&w.guard);
+        return candidate(pool,context,record,flag,kind);
+    }
+    bool send=false;
+    ahead(w,w.cursor.advance(),send);
+    if(send)notify();
+    Visit v{w.keys[i],w.token(i),w.epoch,false};
+    ReleaseSRWLockShared(&w.guard);
+    visit=&v;
+    ++visited;
+    candidate(pool,context,record,flag,kind);
+}
+
 bool eligible(const History& h,U tag,U epoch) noexcept {
     return h.tag==tag && h.epoch==epoch && h.n &&
            (h.confidence.predict() || (h.observations&15)==0);
@@ -512,6 +685,7 @@ bool prepare_vector(Frame& f, P map) noexcept {
     }
     if(send)notify();
     train(f,same);
+    if(horizon)remember(f);
     decoded+=n;
     if(n>1)++multi;
     return true;
@@ -546,8 +720,12 @@ bool retire_price(Frame& f,bool first,P state,P good,P num,P den,I& v) noexcept 
     const auto i=f.order.index;
     if(good!=f.goods[i])return f.order.stop();
     ++active_values;
+    if(first)++first_total;
     auto& route=f.routes[i];
-    if(!read_ready(route,f.items[i],f.epoch)){++too_late;return false;}
+    if(!read_ready(route,f.items[i],f.epoch)){
+        if(!route.valid)++missed_slots;
+        ++too_late;return false;
+    }
     Context current_ctx;
     Price value{};
     if(!current_ctx.load(state,false) || !current_ctx.prices(good,f.delta,f.delta+0x50,value) ||
@@ -556,6 +734,11 @@ bool retire_price(Frame& f,bool first,P state,P good,P num,P den,I& v) noexcept 
     }
     if(route.predicted)++used_early;
     if(route.from_list)++prefetch_hits;
+    if(route.origin)++cross_used;
+    if(first){
+        ++first_ready;
+        if(visit && route.origin==visit->token)++cross_first;
+    }
     v=first?route.answer.before:route.answer.after;
     return true;
 }
@@ -591,7 +774,10 @@ bool retire_market(Frame& f,P good,P state,P map,P orig,P state_map,I& value) no
         return f.order.stop();
     ++active_demands;
     auto& route=f.routes[i];
-    if(!read_ready(route,f.items[i],f.epoch)){++too_late;return false;}
+    if(!read_ready(route,f.items[i],f.epoch)){
+        if(!route.valid)++missed_slots;
+        ++too_late;return false;
+    }
     Context ctx;
     Demand current_input{};
     if(!ctx.load(state,true) || !ctx.demand(good,map,current_input) ||
@@ -600,6 +786,7 @@ bool retire_market(Frame& f,P good,P state,P map,P orig,P state_map,I& value) no
     }
     if(route.predicted)++used_early;
     if(route.from_list)++prefetch_hits;
+    if(route.origin)++cross_used;
     value=route.answer.delta;
     if(value)++nonzero;
     return true;
@@ -638,6 +825,21 @@ bool prepare(Byte* base,bool selected) noexcept {
     if(!selected || GetEnvironmentVariableW(L"V3PERF_ORDERED_BATCH",flag,4)!=1)return true;
     if(flag[0]<L'1' || flag[0]>L'5')return false;
     mode=Mode(flag[0]-L'0');
+    auto option=[](const wchar_t* key,unsigned& value) noexcept {
+        wchar_t s[4]{};
+        const auto n=GetEnvironmentVariableW(key,s,4);
+        if(!n)return GetLastError()==ERROR_ENVVAR_NOT_FOUND;
+        if(n>2)return false;
+        unsigned parsed=0;
+        for(unsigned i=0;i<n;++i){
+            if(s[i]<'0' || s[i]>'9')return false;
+            parsed=parsed*10+unsigned(s[i]-'0');
+        }
+        value=parsed;return true;
+    };
+    if(!option(L"V3PERF_ORDERED_DEPTH",horizon) || !valid_depth(horizon) ||
+       !option(L"V3PERF_ORDERED_STREAMS",stream_count) || !valid_lanes(stream_count) ||
+       (horizon && !predict()) || (mode==Mode::cpu && stream_count!=3))return false;
     if(!QueryPerformanceFrequency(&frequency) || frequency.QuadPart<=0)return false;
     image=base;
     if(std::memcmp(base+0x166b2d0,"\x48\x8b\xc4\x48\x89\x58\x08\x48\x89\x50\x10\x55\x56\x57\x41\x54\x41\x55\x41\x56\x41\x57\x48\x8d",24) ||
@@ -673,6 +875,22 @@ bool prepare(Byte* base,bool selected) noexcept {
        std::memcmp(base+0x98aa40,"\x48\x83\xec\x58\x48\x8b\x05\x6d\x1d\x32\x05\x8b\x11\x48\x85\xc0\x75\x67\x83\xfa\xff\x0f\x84\x8b",24) ||
        std::memcmp(base+0xd2f040,"\x48\x83\xec\x58\x48\x8b\x05\x5d\xed\xf7\x04\x8b\x11\x48\x85\xc0\x75\x67\x83\xfa\xff\x0f\x84\x8b",24) ||
        std::memcmp(base+0x1489980,"\x48\x89\x5c\x24\x10\x48\x89\x74\x24\x18\x57\x48\x83\xec\x40\x8b\xf9\x85\xc9\x0f\x88\x96\x00\x00",24))return false;
+    if(horizon){
+        if(std::memcmp(base+0x16bc650,"\x48\x89\x5c\x24\x08\x48\x89\x6c\x24\x10\x48\x89\x74\x24\x18\x48\x89\x7c\x24\x20\x41\x56\x48\x81",24) ||
+          std::memcmp(base+0x16bc800,"\x48\x89\x5c\x24\x08\x48\x89\x6c\x24\x10\x48\x89\x74\x24\x18\x48\x89\x7c\x24\x20\x41\x56\x48\x81",24) ||
+          std::memcmp(base+0x167f6b0,"\x48\x89\x5c\x24\x08\x48\x89\x6c\x24\x10\x56\x57\x41\x56\x48\x83\xec\x30\x49\x8b\xf8\x4c\x8b\xf2",24) ||
+          std::memcmp(base+0x167ff36,"\x48\x8d\x45\xd7\x48\x89\x44\x24\x20\x48\x8d\x55\xef\x48\x8d\x4d\xb7\xe8\x04\xc7\x03\x00\x90\x48",24) ||
+          std::memcmp(base+0x167ffe7,"\x48\x8d\x45\xd7\x48\x89\x44\x24\x20\x48\x8d\x55\x97\x48\x8d\x4d\xb7\xe8\x03\xc8\x03\x00\x49\x8b",24) ||
+          std::memcmp(base+0x167ff91,"\x49\x8d\x85\x38\x02\x00\x00\x48\x89\x45\x97\x4c\x89\x6d\x9f\x48\x89\x55\xa7\x48\x89\x4d\xaf\x48",24) ||
+          std::memcmp(base+0x16bc7ab,"\x48\x8b\x07\x4c\x8b\x00\x8b\x02\x89\x44\x24\x20\x41\xb9\x01\x00\x00\x00\x4f\x8b\x04\xd0\x48\x8b",24) ||
+          std::memcmp(base+0x16bc95f,"\x48\x8b\x07\x4c\x03\x00\x8b\x01\x89\x44\x24\x20\x41\xb9\x01\x00\x00\x00\x48\x8b\x57\x10\x48\x8b",24) ||
+          std::memcmp(base+0x170c395,"\x48\x8b\x47\x28\x49\xc1\xe0\x04\x4c\x03\x00\x8b\x01\x48\x8b\x4f\x30\x89\x44\x24\x20\xe8\x01\x33",24) ||
+          std::memcmp(base+0x170c465,"\x4c\x8b\x00\x8b\x02\x48\x8b\x51\x08\x48\x8b\x09\x4f\x8b\x04\xd0\x89\x44\x24\x20\xe8\x32\x32\xf7",24) ||
+          std::memcmp(base+0x166b0c6,"\x48\x8d\x4f\x0c\xe8\xd1\xaa\x0c\xff\x48\x8b\xf0\x48\x8b\x57\x10\x48\x8b\xc8\xe8\xa2\x94\xff\xff",24))return false;
+        if(!hook(0x16bc650,on_dispatch<false>,filtered) ||
+           !hook(0x16bc800,on_dispatch<true>,full) ||
+           !hook(0x167f6b0,on_candidate,candidate))return false;
+    }
     return (!predict() || (hook(0x166b2d0,on_country,country) && hook(0x164d390,on_score,score))) && hook(0xc86710,on_estimate,estimate) &&
         hook(0x148b700,on_scale,scale) && hook(0xdbbba0,on_value,price_fn) &&
         hook(0x1043ce0,on_market,market_fn);
@@ -680,6 +898,14 @@ bool prepare(Byte* base,bool selected) noexcept {
 
 void start() noexcept {
     if(!image)return;
+    wchar_t path[32768]{};
+    constexpr wchar_t suffix[]=L".ordered";
+    const auto len=GetEnvironmentVariableW(L"V3PERF_TEST_TRACE",path,32768);
+    if(!len || len>32768-sizeof(suffix)/sizeof(wchar_t)){fail(-37);return;}
+    std::memcpy(path+len,suffix,sizeof(suffix));
+    metrics=CreateFileW(path,GENERIC_WRITE,FILE_SHARE_READ,nullptr,CREATE_NEW,
+                        FILE_ATTRIBUTE_NORMAL,nullptr);
+    if(metrics==INVALID_HANDLE_VALUE){fail(-37);return;}
     if(mode==Mode::cpu){enabled=true;return;}
     wake=CreateEventW(nullptr,FALSE,FALSE,nullptr);
     if(!wake){fail(-35);return;}
@@ -698,7 +924,10 @@ std::size_t summary(char* buf,std::size_t cap) noexcept {
         "late=%llu price=%llu market=%llu prices_checked=%llu markets_checked=%llu "
         "prices_used=%llu markets_used=%llu nonzero=%llu stale=%llu bad_order=%llu "
         "mismatch=%llu gather_us=%llu device_us=%llu "
-        "countries=%llu states=%llu prefetch_sent=%llu prefetch_used=%llu h2d=%llu\n",
+        "countries=%llu states=%llu prefetch_sent=%llu prefetch_used=%llu h2d=%llu "
+        "depth=%u streams=%u pools=%llu candidates=%llu ahead=%llu visited=%llu forecasts_cross=%llu "
+        "sent_cross=%llu used_cross=%llu first_cross=%llu first_ready=%llu first_total=%llu "
+        "conflicts=%llu no_slot=%llu saturated=%llu\n",
         unsigned(mode),error.load(),scores.load(),frames.load(),vectors.load(),decoded.load(),multi.load(),
         invalid.load(),empty.load(),duplicates.load(),reentered.load(),forecasts.load(),predicted.load(),
         right.load(),wrong.load(),used_early.load(),trained.load(),skipped.load(),enqueued.load(),computed.load(),
@@ -707,7 +936,20 @@ std::size_t summary(char* buf,std::size_t cap) noexcept {
         value_hits.load(),demand_hits.load(),nonzero.load(),stale.load(),order_errors.load(),
         mismatches.load(),capture_ticks.load()*1000000/U(frequency.QuadPart),
         device_ticks.load()*1000000/U(frequency.QuadPart),countries.load(),states.load(),
-        prefetched.load(),prefetch_hits.load(),upload_bytes.load());
+        prefetched.load(),prefetch_hits.load(),upload_bytes.load(),horizon,stream_count,
+        windows.load(),candidates.load(),max_ahead.load(),visited.load(),predictions.load(),
+        cross_sent.load(),cross_used.load(),cross_first.load(),first_ready.load(),first_total.load(),
+        conflicts.load(),missed_slots.load(),saturated.load());
     return n>0 && size_t(n)<cap ? size_t(n):0;
+}
+void report() noexcept {
+    if(metrics==INVALID_HANDLE_VALUE)return;
+    char line[1536];
+    auto n=std::snprintf(line,sizeof(line),"pid=%lu ms=%llu epoch=%llu active=%u ",
+                        GetCurrentProcessId(),GetTickCount64(),session_reset::generation(),unsigned(enabled.load()));
+    if(n<=0 || size_t(n)>=sizeof(line))return;
+    auto bytes=summary(line+n,sizeof(line)-size_t(n));
+    DWORD written{};
+    if(!bytes || !WriteFile(metrics,line,DWORD(n+bytes),&written,nullptr) || written!=n+bytes)fail(-38);
 }
 } // namespace v3::cuda_market::ordered

@@ -3,6 +3,28 @@
 #include <thread>
 
 namespace v3::cuda_market::ordered {
+void exercise_cursor(){
+    Horizon h;
+    assert(!h.reset(49,0) && !h.reset(129,16) && !h.reset(0,32) && !h.reset(1,9));
+    for(unsigned d:{8u,16u,32u,64u})for(unsigned n:{1u,8u,9u,49u,128u}){
+        assert(h.reset(n,d));
+        assert(h.initial==(n<d?n:d));
+        std::atomic<unsigned> seen[max_candidates]{};
+        for(unsigned i=0;i<h.initial;++i)++seen[i];
+        std::thread workers[8];
+        for(unsigned k=0;k<8;++k)workers[k]=std::thread([&,k]{
+            for(unsigned i=k;i<n;i+=8){
+                const auto j=h.advance();
+                if(j<n)++seen[j];
+            }
+        });
+        for(auto& worker:workers)worker.join();
+        for(unsigned i=0;i<n;++i)assert(seen[i]==1);
+        assert(h.assigned==n && h.advance()==n);
+    }
+    static_assert(valid_lanes(3) && valid_lanes(4) && valid_lanes(6) && valid_lanes(8));
+    static_assert(!valid_lanes(5) && !valid_lanes(0) && !valid_lanes(9));
+}
 void exercise_cache(){
     // Map only a flag page. No executable code, game or CUDA device is needed.
     constexpr unsigned flag=0x5c9d578;
@@ -74,6 +96,7 @@ void exercise_cache(){
 }
 }
 int main(){
+    v3::cuda_market::ordered::exercise_cursor();
     v3::cuda_market::ordered::exercise_cache();
     std::puts("PASS ordered cache: duplicate, hash collision, stale reply, MP bypass and concurrent hits");
 }

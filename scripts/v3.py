@@ -41,7 +41,15 @@ def check_game(exe):
 ORDERED = {'cpu': 1, 'verify': 2, 'gpu': 3, 'eager-verify': 4, 'eager': 5}
 
 
-def validate_ordered(mode, traced, cuda_capture, live_market, device, jobs, *studies):
+DEPTHS = (0, 8, 16, 32, 64)
+STREAMS = (3, 4, 6, 8)
+
+
+def validate_ordered(mode, traced, cuda_capture, live_market, device, jobs, *studies, depth=0, streams=3):
+    if (type(depth) is not int or depth not in DEPTHS or type(streams) is not int or
+            streams not in STREAMS or (depth and mode not in ('gpu', 'verify')) or
+            (streams != 3 and mode in (None, 'cpu'))):
+        raise ValueError('Invalid ordered depth or stream count')
     if mode is not None and (mode not in ORDERED or not traced or cuda_capture or live_market
                              or device != 0 or jobs or any(s is not None for s in studies)):
         raise ValueError('Ordered batch requires a separate tuned single-player test on device 0')
@@ -49,9 +57,10 @@ def validate_ordered(mode, traced, cuda_capture, live_market, device, jobs, *stu
 
 def launch(exe, *, tuned=True, test_args=(), trace=None, visible=False, cuda_capture=False,
            live_market=None, market_device=0, pop_jobs=0, post_study=None, producer_window=None, scope_study=None,
-           ordered_batch=None):
+           ordered_batch=None, ordered_depth=0, ordered_streams=3):
     validate_ordered(ordered_batch, tuned and test_args and trace, cuda_capture, live_market,
-                     market_device, pop_jobs, post_study, producer_window, scope_study)
+                     market_device, pop_jobs, post_study, producer_window, scope_study,
+                     depth=ordered_depth, streams=ordered_streams)
     if scope_study is not None:
         if (type(scope_study) is not int or scope_study not in range(5) or
                 post_study is not None or producer_window is not None):
@@ -75,6 +84,8 @@ def launch(exe, *, tuned=True, test_args=(), trace=None, visible=False, cuda_cap
     cmd = [str(exe), *test_args]
     env = os.environ.copy()
     env.pop('V3PERF_ORDERED_BATCH', None)
+    env.pop('V3PERF_ORDERED_DEPTH', None)
+    env.pop('V3PERF_ORDERED_STREAMS', None)
     env.pop('V3PERF_POP_JOBS', None)
     env.pop('V3PERF_SCOPE_STUDY', None)
     env.pop('V3PERF_POST_STUDY', None)
@@ -101,6 +112,8 @@ def launch(exe, *, tuned=True, test_args=(), trace=None, visible=False, cuda_cap
             env['V3PERF_TEST_TRACE'] = str(trace)
             if ordered_batch is not None:
                 env['V3PERF_ORDERED_BATCH'] = str(ORDERED[ordered_batch])
+                env['V3PERF_ORDERED_DEPTH'] = str(ordered_depth)
+                env['V3PERF_ORDERED_STREAMS'] = str(ordered_streams)
             if scope_study is not None:
                 env['V3PERF_SCOPE_STUDY'] = str(scope_study)
             if post_study is not None:

@@ -56,3 +56,52 @@ class OrderedTests(unittest.TestCase):
                          dict(live_market='auto-gpu'), dict(ordered_batch=None)]:
             with self.assertRaises(ValueError):
                 compare.conditions(meta | override)
+
+    @patch('v3.psutil.Popen')
+    @patch('v3.check_game')
+    def test_depth_and_streams(self, _, start):
+        args = dict(test_args=['-handsoff'], trace=Path('engine.csv'))
+        with patch.dict(v3.os.environ, V3PERF_ORDERED_DEPTH='64', V3PERF_ORDERED_STREAMS='8'):
+            v3.launch(v3.EXE)
+            self.assertNotIn('V3PERF_ORDERED_DEPTH', start.call_args.kwargs['env'])
+            self.assertNotIn('V3PERF_ORDERED_STREAMS', start.call_args.kwargs['env'])
+        for d in v3.DEPTHS:
+            for s in v3.STREAMS:
+                v3.launch(v3.EXE, **args, ordered_batch='gpu', ordered_depth=d, ordered_streams=s)
+                self.assertEqual(start.call_args.kwargs['env']['V3PERF_ORDERED_DEPTH'], str(d))
+                self.assertEqual(start.call_args.kwargs['env']['V3PERF_ORDERED_STREAMS'], str(s))
+        for mode, d, s in [('eager', 8, 3), ('cpu', 0, 8), (None, 8, 3), ('gpu', 4, 8),
+                           ('gpu', 8, 5), ('gpu', False, 3), ('verify', 64, 8.0)]:
+            with self.assertRaises(ValueError):
+                v3.launch(v3.EXE, **args, ordered_batch=mode, ordered_depth=d, ordered_streams=s)
+
+    def test_window_samples(self):
+        import tempfile
+        from ordered_stats import ordered_window, SAMPLED
+        meta = dict(ordered_batch='gpu', ordered_depth=16, ordered_streams=6, pid=15)
+
+        def sample(ms, scale):
+            row = dict.fromkeys(SAMPLED, 0)
+            row.update(price=12*scale, market=6*scale, first_total=6*scale, first_ready=2*scale,
+                       late=12*scale, pid=15, ms=ms, epoch=1, active=1, error=0, mismatch=0,
+                       bad_order=0, stale=0, mode=3, depth=16, streams=6)
+            return '[ordered] ' + ' '.join(f'{key}={val}' for key, val in row.items())
+
+        with tempfile.TemporaryDirectory() as d, patch('live_stats.bounds', return_value=(1, 3)):
+            folder = Path(d)
+            (folder/'clock_ms.txt').write_text('100')
+            trace = folder/'engine.csv.ordered'
+            lines = [sample(500, 0), sample(1200, 1), sample(3000, 2), sample(3400, 3)]
+            trace.write_text('\n'.join(lines))
+            result = ordered_window(folder, meta)
+            self.assertEqual(result['samples'], 2)
+            self.assertEqual(result['price'], 12)
+            self.assertAlmostEqual(result['timely'], 1/3)
+            self.assertAlmostEqual(result['first_timely'], 1/3)
+            for field in ('pid', 'depth', 'streams', 'active', 'epoch', 'mode', 'mismatch'):
+                import re
+                lines[2] = re.sub(field+r'=\d+', field+'=0' if field != 'mismatch' else 'mismatch=1',
+                                  sample(3000, 2))
+                trace.write_text('\n'.join(lines))
+                with self.assertRaises(ValueError):
+                    ordered_window(folder, meta)
