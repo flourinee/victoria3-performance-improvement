@@ -29,3 +29,40 @@ extern "C" __global__ void population_values(const v3::pop_jobs::Input* in,
     const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i<count) out[i]=v3::pop_jobs::compute(in[i]);
 }
+
+#include "market_packet.hpp"
+namespace mp = v3::cuda_market::live::pipe;
+
+// One dependency edge for the entire batch: every changed static row is
+// available before any order reads it, including duplicates within this batch.
+extern "C" __global__ void update_market_rows(const mp::Packet* p,mp::Base* resident) {
+    const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=p->updates)return;
+    const auto* h=reinterpret_cast<const PacketHeader*>(p+1);
+    const auto* refs=reinterpret_cast<const mp::Ref*>(h+p->count);
+    const auto* updates=reinterpret_cast<const mp::Patch*>(refs+p->rows);
+    resident[updates[i].slot]=updates[i].data;
+}
+
+struct ResidentView {
+    const mp::Base* base;
+    const mp::Ref* ref;
+    __host__ __device__ Fixed operator[](unsigned i) const noexcept {
+        const auto& b=base[ref[i].slot];
+        return {b.original,b.state,b.weight,b.minimum,b.maximum,b.price,ref[i].order};
+    }
+};
+struct OrderView { v3::cuda_market::I divisor; unsigned count; ResidentView rows; };
+
+extern "C" __global__ void project_market_orders(const mp::Packet* p,const mp::Base* resident,Totals* out) {
+    const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=p->count)return;
+    const auto* headers=reinterpret_cast<const PacketHeader*>(p+1);
+    const auto& h=headers[i];
+    const auto* refs=reinterpret_cast<const mp::Ref*>(headers+p->count);
+    Basis b;
+    b.prepare(OrderView{h.divisor,h.count,{resident,refs+h.first}});
+    out[i]={b.sum,b.total,b.next_sum,b.next_total};
+    auto* pairs=reinterpret_cast<Pair*>(out+p->count);
+    for(unsigned j=0;j<h.count;++j)pairs[h.first+j]={b.rows[j].clamped,b.rows[j].next};
+}

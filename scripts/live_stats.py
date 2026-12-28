@@ -1,7 +1,11 @@
 """Read only the declared market backend's in-window evidence."""
 import datetime as dt
 
-MODES = ('cpu', 'gpu', 'verify', 'full-cpu', 'full-gpu', 'full-verify')
+PIPE_MODES = tuple(f'{kind}-{suffix}' for kind in ('pipe', 'graph', 'auto')
+                   for suffix in ('gpu', 'verify'))
+MODES = ('cpu', 'gpu', 'verify', 'full-cpu', 'full-gpu', 'full-verify') + PIPE_MODES
+PIPE_COUNTERS = ('refs', 'updates', 'graphs', 'replays', 'cpu_items', 'cpu_batches',
+                 'cpu_us', 'device_hits', 'submit_us')
 JOBS = ('qual', 'mig', 'pol')
 JOB_COUNTERS = ('calls', 'submitted', 'published', 'hits', 'verified', 'applied', 'launches', 'us')
 COUNTERS = ('requests', 'misses', 'matches', 'shadow', 'applied', 'busy', 'waiting',
@@ -80,6 +84,27 @@ def inspect(folder, meta):
         if int(a['ms']) > int(b['ms']) or any(int(a[k]) > int(b[k]) for k in COUNTERS):
             raise ValueError('Inconsistent backend counters')
     d = {k:int(points[-1][k])-int(points[0][k]) for k in COUNTERS}
+    if mode in PIPE_MODES:
+        if any(not set(PIPE_COUNTERS + ('peak', 'h2d', 'd2h', 'cold')) <= row.keys()
+               for row in points):
+            raise ValueError('Missing pipeline evidence')
+        if any(not 0 <= int(row['peak']) <= 3 or any(int(row[k]) < 0 for k in PIPE_COUNTERS)
+               for row in points):
+            raise ValueError('Invalid pipeline dimensions')
+        if any(int(a[k]) > int(b[k]) for a, b in zip(points, points[1:])
+               for k in PIPE_COUNTERS + ('peak',)):
+            raise ValueError('Nonmonotonic pipeline counters')
+        d.update({k: int(points[-1][k])-int(points[0][k]) for k in PIPE_COUNTERS})
+        d['peak_flight'] = int(points[-1]['peak'])
+        if not d['refs'] or not d['peak_flight'] or not d['device_hits']:
+            raise ValueError('No live device reuse in pipeline window')
+        if mode.startswith('pipe-'):
+            if int(points[-1]['graphs']) or int(points[-1]['replays']):
+                raise ValueError('Unexpected graph launches')
+        elif not d['replays'] or not int(points[-1]['graphs']):
+            raise ValueError('Missing graph replay')
+        if not mode.startswith('auto-') and int(points[-1]['cpu_items']):
+            raise ValueError('Unexpected CPU scheduling')
     jobs = job_deltas(points, mode, mask)
     if mask:
         d.update(pop_jobs=mask, population=jobs)

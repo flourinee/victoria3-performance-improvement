@@ -41,8 +41,11 @@ def main():
     vram.preflight(6144)
     subprocess.run([local/'pop_jobs_driver_test.exe'], check=True, timeout=120)
     subprocess.run([exe], check=True, timeout=120)
+    pipeline=local/'market_pipeline_driver_test.exe'
+    subprocess.run([pipeline],check=True,timeout=150)
     for path in args.capture:
         subprocess.run([exe,path],check=True,timeout=120)
+        subprocess.run([pipeline,path],check=True,timeout=150)
     with tempfile.TemporaryDirectory(dir=local) as folder:
         for mode in MODES:
             run_worker(local/'live_worker_test.exe',Path(folder)/mode,mode)

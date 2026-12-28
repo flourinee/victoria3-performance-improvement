@@ -72,6 +72,7 @@ if ($LiveMarket) {
     Build-Target -I.local -isystem "$env:CUDA_PATH/include" -DV3_LIVE_MARKET -c native/cuda/live_market.cpp -o .local/live_market.o
     Build-Target -I.local -isystem "$env:CUDA_PATH/include" -DV3_DRIVER_TEST native/cuda/pop_jobs_test.cpp -o .local/pop_jobs_driver_test.exe
     Build-Target -I.local -isystem "$env:CUDA_PATH/include" -DV3_DRIVER_TEST native/cuda/live_basis_test.cpp -o .local/live_driver_test.exe
+    Build-Target -I.local -isystem "$env:CUDA_PATH/include" -DV3_DRIVER_TEST native/cuda/market_pipeline_test.cpp -o .local/market_pipeline_driver_test.exe
     Build-Target -DV3_LIVE_WORKER_TEST -DV3_LIVE_MARKET native/economy/market_delta_fast_test.cpp .local/live_market.o -o .local/live_worker_test.exe
     $liveFlags = @('-DV3_LIVE_MARKET', '.local/live_market.o')
 }
@@ -188,6 +189,9 @@ if ($LASTEXITCODE) { throw 'Population math failed' }
 Build-Target native/cuda/live_basis_test.cpp @traceFlags -o .local/live_basis_cpu_test.exe
 & .local\live_basis_cpu_test.exe
 if ($LASTEXITCODE -ne 0) { throw "Market basis test failed" }
+Build-Target native/cuda/market_pipeline_test.cpp -o .local/market_pipeline_test.exe
+& .local\market_pipeline_test.exe
+if ($LASTEXITCODE) { throw "Market packet or scheduler test failed" }
 Build-Target native/cuda/market_resident_test.cpp @traceFlags -o .local/market_resident_test.exe
 & .local\market_resident_test.exe
 if ($LASTEXITCODE -ne 0) { throw "Resident market test failed" }

@@ -2,7 +2,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include "live_market.hpp"
-#include "live_driver.hpp"
+#include "live_pipeline.hpp"
 #include "../scheduling/session_reset.hpp"
 #include <atomic>
 #include <cstdio>
@@ -17,6 +17,7 @@ enum class Status { empty, pending, ready };
 struct alignas(64) Slot {
     SRWLOCK lock{};
     Status status{};
+    bool from_device{};
     U generation{}, hash{};
     Key key{};
     Basis value{};
@@ -36,6 +37,13 @@ std::atomic<int> failure{};
 std::atomic<bool> active{};
 Mode mode=Mode::off;
 bool full=false;
+enum class Policy { serial, streams, graphs, adaptive };
+Policy policy=Policy::serial;
+const char* pipeline_name="";
+std::atomic<bool> parked{};
+std::atomic<U> static_updates{}, references{}, replayed{}, captured{}, peak_flight{},
+               local_jobs{}, local_batches{}, local_time{}, device_hits{}, submitted_us{};
+static_assert(Driver::capacity==pipe::batch_limit);
 const unsigned char* role_byte=nullptr;
 int device{};
 HANDLE wake=nullptr;
@@ -57,12 +65,16 @@ void maximum(std::atomic<U>& what,U value) noexcept {
     while(old<value && !what.compare_exchange_weak(old,value,std::memory_order_relaxed)) {}
 }
 void notify(unsigned i) noexcept {
-    if (!pending[i/64].fetch_or(U(1)<<(i%64),std::memory_order_release)) SetEvent(wake);
+    const U previous=pending[i/64].fetch_or(U(1)<<(i%64),std::memory_order_release);
+    if(policy==Policy::serial) {
+        if(!previous)SetEvent(wake);
+    } else if(parked.exchange(false,std::memory_order_acq_rel)) SetEvent(wake);
 }
 
 // The game's reader uses try-locks only. The worker may wait for the bounded
 // numeric copy. No native pointer survives the callback.
-unsigned collect(Driver& driver,Work* work,unsigned& cursor) noexcept {
+template<class Buffer>
+unsigned collect(Buffer& driver,Work* work,unsigned& cursor) noexcept {
     unsigned n=0;
     for(unsigned scanned=0;scanned<words && n<Driver::capacity;scanned++){
         unsigned wi=cursor;
@@ -86,19 +98,8 @@ unsigned collect(Driver& driver,Work* work,unsigned& cursor) noexcept {
     }
     return n;
 }
-bool batch(Driver& driver,Work* work,unsigned n) noexcept {
-    LARGE_INTEGER a{},b{};
-    QueryPerformanceCounter(&a);
-    if(!driver.run(n,full)) { disable(driver.error);return false; }
-    QueryPerformanceCounter(&b);
-    upload_bytes.fetch_add(driver.upload,std::memory_order_relaxed);
-    download_bytes.fetch_add(driver.download,std::memory_order_relaxed);
-    U us=U(b.QuadPart-a.QuadPart)*1000000/U(frequency.QuadPart);
-    batches.fetch_add(1,std::memory_order_relaxed);
-    batch_items.fetch_add(n,std::memory_order_relaxed);
-    maximum(largest,n);
-    maximum(slowest_us,us);
-    transfer_us.fetch_add(us,std::memory_order_relaxed);
+template<class Buffer>
+bool publish(Buffer& driver,const Work* work,unsigned n,bool device_result) noexcept {
     for(unsigned i=0;i<n;i++){
         // Always check one full result per batch. Verify mode checks all of
         // them plus every consumed output against the original CPU hook.
@@ -122,6 +123,7 @@ bool batch(Driver& driver,Work* work,unsigned n) noexcept {
             if(current(work[i].generation)){
                 std::memcpy(&slot.value,&driver.results[i],
                             offsetof(Basis,rows)+slot.key.count*sizeof(Basis::Value));
+                slot.from_device=device_result;
                 slot.status=Status::ready;
                 published.fetch_add(1,std::memory_order_relaxed);
             } else {
@@ -132,6 +134,22 @@ bool batch(Driver& driver,Work* work,unsigned n) noexcept {
         ReleaseSRWLockExclusive(&slot.lock);
     }
     return true;
+}
+
+bool batch(Driver& driver,Work* work,unsigned n) noexcept {
+    LARGE_INTEGER a{},b{};
+    QueryPerformanceCounter(&a);
+    if(!driver.run(n,full)) { disable(driver.error);return false; }
+    QueryPerformanceCounter(&b);
+    upload_bytes.fetch_add(driver.upload,std::memory_order_relaxed);
+    download_bytes.fetch_add(driver.download,std::memory_order_relaxed);
+    U us=U(b.QuadPart-a.QuadPart)*1000000/U(frequency.QuadPart);
+    batches.fetch_add(1,std::memory_order_relaxed);
+    batch_items.fetch_add(n,std::memory_order_relaxed);
+    maximum(largest,n);
+    maximum(slowest_us,us);
+    transfer_us.fetch_add(us,std::memory_order_relaxed);
+    return publish(driver,work,n,true);
 }
 
 // Separate directories prevent a burst of population work evicting prices.
@@ -274,9 +292,95 @@ bool population_batch(Driver& driver) noexcept {
     return true;
 }
 
+// One FIFO owner. Producers only copy numeric keys; pending slots cannot
+// be reused until the matching stamp and full-key comparison at publication.
+void run_pipeline(Driver& driver) noexcept {
+    pipe::Pipeline queue(driver);
+    if(!queue.init(policy!=Policy::streams)){disable(driver.error);return;}
+    struct Flight {
+        Work work[Driver::capacity]{};
+        unsigned n{};
+        pipe::Scheduler::Sample* cost{};
+        U started{};
+    };
+    Flight flights[pipe::lanes]{};
+    pipe::Scheduler estimates;
+    unsigned cursor=0,head=0,depth=0;
+    auto now=[]() -> U { LARGE_INTEGER t{};QueryPerformanceCounter(&t);return U(t.QuadPart); };
+    auto us=[](U t){return t*1000000/U(frequency.QuadPart);};
+    active.store(true,std::memory_order_release);
+    while(active.load(std::memory_order_acquire)){
+        if(depth){
+            auto& lane=queue.buffers[head];
+            auto& job=flights[head];
+            // Only block this worker if all three buffers are in use.
+            auto result=lane.poll(driver,queue.api,depth==pipe::lanes);
+            if(result==pipe::Lane::Poll::error){disable(driver.error);return;}
+            if(result==pipe::Lane::Poll::complete){
+                const U time=now()-job.started;
+                job.cost->observe(true,time);
+                transfer_us+=us(time);
+                ++batches;
+                batch_items+=job.n;
+                maximum(largest,job.n);
+                maximum(slowest_us,us(time));
+                upload_bytes+=lane.upload;
+                download_bytes+=lane.download;
+                references+=lane.packet->rows;
+                static_updates+=lane.packet->updates;
+                if(!publish(lane,job.work,job.n,true))return;
+                head=(head+1)%pipe::lanes;
+                --depth;
+            }
+        }
+        auto index=(head+depth)%pipe::lanes;
+        auto& lane=queue.buffers[index];
+        auto& job=flights[index];
+        unsigned n=collect(lane,job.work,cursor);
+        if(!n && !depth){
+            // Arm before rechecking. A racing producer either appears in
+            // this scan or signals the auto-reset event.
+            parked.exchange(true,std::memory_order_acq_rel);
+            n=collect(lane,job.work,cursor);
+            if(!n && active.load(std::memory_order_acquire) &&
+               WaitForSingleObject(wake,INFINITE)!=WAIT_OBJECT_0){disable(-3);return;}
+            parked.store(false,std::memory_order_release);
+        }
+        if(!n){
+            if(depth)SwitchToThread();
+            continue;
+        }
+        unsigned rows=0;
+        for(unsigned k=0;k<n;++k)rows+=unsigned(lane.host[k].count);
+        job.n=n;
+        job.cost=&estimates.classify(n,rows);
+        job.started=now();
+        // A synchronous CPU completion is the deadline for these speculative
+        // requests. Resample both alternatives even after a long CPU streak.
+        if(policy==Policy::adaptive && !job.cost->choose(depth,job.cost->cpu)){
+            for(unsigned k=0;k<n;++k)lane.results[k].prepare(lane.host[k]);
+            const U time=now()-job.started;
+            job.cost->observe(false,time);
+            ++local_batches;
+            local_jobs+=n;
+            local_time+=us(time);
+            if(!publish(lane,job.work,n,false))return;
+            continue;
+        }
+        const auto was_created=lane.created, was_replayed=lane.replayed;
+        if(!lane.submit(driver,queue.api,n,job.work[0].generation)){disable(driver.error);return;}
+        captured+=lane.created-was_created;
+        replayed+=lane.replayed-was_replayed;
+        submitted_us+=us(now()-job.started);
+        ++depth;
+        maximum(peak_flight,depth);
+    }
+}
+
 DWORD WINAPI worker(void*) {
     Driver driver;
     if(!driver.init(device)){disable(driver.error);return 0;}
+    if(policy!=Policy::serial){run_pipeline(driver);return 0;}
     Work work[Driver::capacity]{};
     unsigned cursor=0;
     active.store(true,std::memory_order_release);
@@ -301,6 +405,7 @@ bool lookup(const Probe& p,U g,Result& result,Counts& c) noexcept {
     const bool same_epoch=s.generation==g;
     if(same_epoch && s.status==Status::ready && s.hash==hash && s.key.matches(p.key)){
         result=full?s.value.select(p.changes.target):s.value.finish(p.key,p.changes);
+        if(policy!=Policy::serial && s.from_device)device_hits.fetch_add(1,std::memory_order_relaxed);
         ReleaseSRWLockShared(&s.lock);
         return true;
     }
@@ -343,16 +448,25 @@ void start(const unsigned char* role) noexcept {
     wchar_t* name=option;
     full=std::wcsncmp(option,L"full-",5)==0;
     if(full) name+=5;
+    else if(!std::wcsncmp(option,L"pipe-",5)) {
+        name+=5;policy=Policy::streams;pipeline_name="pipe-";
+    } else if(!std::wcsncmp(option,L"graph-",6)){
+        name+=6;policy=Policy::graphs;pipeline_name="graph-";
+    } else if(!std::wcsncmp(option,L"auto-",5)){
+        name+=5;policy=Policy::adaptive;pipeline_name="auto-";
+    }
+    if(policy!=Policy::serial)full=true;
     if(!std::wcscmp(name,L"verify")) selected=Mode::verify;
     else if(!std::wcscmp(name,L"gpu")) selected=Mode::gpu;
     else if(!std::wcscmp(name,L"cpu")) selected=Mode::cpu;
     else return;
+    if(policy!=Policy::serial && selected==Mode::cpu)return;
     len=GetEnvironmentVariableW(L"V3PERF_LIVE_DEVICE",option,16);
     if(len!=1 || option[0]<L'0' || option[0]>L'9')return;
     device=option[0]-L'0';
     len=GetEnvironmentVariableW(L"V3PERF_POP_JOBS",option,16);
     if(len){
-        if(len!=1 || option[0]<L'1' || option[0]>L'7' || selected==Mode::cpu || !full)return;
+        if(len!=1 || option[0]<L'1' || option[0]>L'7' || selected==Mode::cpu || !full || policy!=Policy::serial)return;
         pop_mask=unsigned(option[0]-L'0');
     }
     constexpr wchar_t suffix[]=L".live";
@@ -439,7 +553,7 @@ void report() noexcept {
         "bypass=%llu stale=%llu zero=%llu rows=%llu changed=%llu collisions=%llu batches=%llu "
         "items=%llu published=%llu max_batch=%llu total_us=%llu max_us=%llu checked=%llu "
         "mismatch=%llu rejected=%llu h2d=%llu d2h=%llu cold=%llu\n",
-        GetCurrentProcessId(),GetTickCount64(),full?"full-":"",mode==Mode::cpu?"cpu":mode==Mode::gpu?"gpu":"verify",
+        GetCurrentProcessId(),GetTickCount64(),policy!=Policy::serial?pipeline_name:(full?"full-":""),mode==Mode::cpu?"cpu":mode==Mode::gpu?"gpu":"verify",
         device,unsigned(active.load()),failure.load(),session_reset::generation(),requests,misses,
         matches,shadow,applied,busy,waiting,submitted,bypass,stale,zero,rows,changed,
         collisions.load(),batches.load(),batch_items.load(),published.load(),largest.load(),
@@ -447,6 +561,16 @@ void report() noexcept {
         upload_bytes.load(),download_bytes.load(),local_answers.load());
     if(n<=0 || size_t(n)>=sizeof(line))return;
     size_t used=size_t(n)-1;
+    if(policy!=Policy::serial) {
+        const int len=std::snprintf(line+used,sizeof(line)-used,
+            " refs=%llu updates=%llu graphs=%llu replays=%llu peak=%llu cpu_items=%llu "
+            "cpu_batches=%llu cpu_us=%llu device_hits=%llu submit_us=%llu",
+            references.load(),static_updates.load(),captured.load(),replayed.load(),
+            peak_flight.load(),local_jobs.load(),local_batches.load(),local_time.load(),
+            device_hits.load(),submitted_us.load());
+        if(len<0 || size_t(len)>=sizeof(line)-used)return;
+        used+=size_t(len);
+    }
     const char* names[]={"qual","mig","pol"};
     for(unsigned i=0;i<pj::kinds;i++){
         if(!(pop_mask & (1u<<i)))continue;
