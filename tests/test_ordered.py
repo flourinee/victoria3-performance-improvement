@@ -213,3 +213,59 @@ class OrderedTests(unittest.TestCase):
         for bad in (b | dict(pipeline='forecast'), b | dict(depth=32), b | dict(streams=3)):
             with self.assertRaises(ValueError):
                 paired([a, b, bad, a], 'abba', pipelines=True)
+
+    def test_adaptive_evidence(self):
+        from ordered_stats import validate_routing, ROUTING
+        counts = dict.fromkeys(ROUTING, 0)
+        counts.update(small=11, cold=1, busy_cpu=2, gpu_vectors=9, decoded=31,
+                      vectors=23, probes=2, transitions=1, cpu_reads=45, cpu_first=15, acc_stops=1)
+        validate_routing(counts, 7)
+        for stage, change in [(7, dict(vectors=24)), (7, dict(cpu_reads=46)), (7, dict(probes=10)),
+                              (7, dict(cpu_first=3)), (7, dict(countries=1)), (6, {}), (5, {})]:
+            with self.assertRaises(ValueError):
+                validate_routing(counts | change, stage)
+        with self.assertRaises(ValueError):
+            validate_routing({}, 7)
+
+    def test_adaptive_comparison(self):
+        from ordered_sweep import paired
+        a = dict(depth=64, streams=3, pipeline='hybrid', elapsed_ns=120, timely=0.29)
+        b = a | dict(pipeline='adaptive', elapsed_ns=100, timely=0.11)
+        result = paired([a, b, b, a], 'abba', pipelines=True, baseline='hybrid')
+        self.assertAlmostEqual(result['speedup'], 1.2)
+        self.assertAlmostEqual(result['delta_pp'], -18)
+        with self.assertRaises(ValueError):
+            paired([a, b, b, a], 'abba', pipelines=True, baseline='size')
+        with self.assertRaises(ValueError):
+            paired([a, b, b, a], 'abba', baseline='hybrid')
+
+    def test_cpu_bypass_is_not_a_device_hit(self):
+        import tempfile
+        from ordered_stats import ordered_window, SAMPLED, ROUTING, EXTRA
+        meta = dict(ordered_batch='gpu', ordered_depth=64, ordered_streams=3, pid=15,
+                    ordered_pipeline='adaptive', ordered_routing=1)
+        def sample(ms, n):
+            row = dict.fromkeys(SAMPLED + EXTRA + ROUTING, 0)
+            row.update(price=12*n, market=6*n, first_total=6*n, first_ready=3*n,
+                       cpu_reads=18*n, cpu_first=6*n, small=2*n, busy_cpu=n, cold=n, gpu_vectors=2*n,
+                       late=9*n, pid=15, ms=ms, epoch=1, active=1, error=0, mismatch=0, pipeline=7,
+                       bad_order=0, stale=0, mode=3, depth=64, streams=3, right=3*n, wrong=n,
+                       mirror_before=n, mirror_after=2*n, computed=4*n)
+            return '[ordered] ' + ' '.join(f'{key}={val}' for key, val in row.items())
+        with tempfile.TemporaryDirectory() as d, patch('live_stats.bounds', return_value=(1, 3)):
+            folder = Path(d)
+            (folder/'clock_ms.txt').write_text('100')
+            trace = folder/'engine.csv.ordered'
+            trace.write_text(sample(1200, 1)+'\n'+sample(2500, 2))
+            w = ordered_window(folder, meta)
+            self.assertEqual(w['cpu_vectors'], 4)
+            self.assertEqual(w['reads'], 36)
+            self.assertEqual(w['selected_timely'], .5)
+            self.assertEqual(w['timely'], .25)
+            self.assertAlmostEqual(w['full_ready'], 1/6)
+            self.assertEqual(w['first_timely'], .25)
+            self.assertAlmostEqual(w['full_first'], 1/6)
+            self.assertEqual(w['prediction_rate'], .75)
+            self.assertEqual(w['d2h'], 192)
+            with self.assertRaises(ValueError):
+                ordered_window(folder, dict(meta, ordered_routing=0))

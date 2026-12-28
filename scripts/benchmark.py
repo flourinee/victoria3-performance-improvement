@@ -457,7 +457,7 @@ def replay(profile, navy_copy=False, *, vulkan=False, late=False, war=None, year
         meta['cuda_capture'] = True
     if ordered_batch is not None:
         meta.update(ordered_batch=ordered_batch, ordered_depth=ordered_depth, ordered_streams=ordered_streams,
-                    ordered_pipeline=ordered_pipeline)
+                    ordered_pipeline=ordered_pipeline, ordered_routing=1)
     if scope_study is not None:
         meta['scope_study'] = scope_study
     if post_study is not None:
@@ -737,7 +737,7 @@ if __name__ == '__main__':
     parser.add_argument('--navy-copy', action='store_true')
     study = parser.add_mutually_exclusive_group()
     parser.add_argument('--ordered-pipeline', choices=PIPELINES, default='plain',
-                        help='逐级启用基础量常驻、按商品更新预测、跨候选优先调度和混合估价')
+                        help='基础量常驻、混合估价、轻量预测、固定大小或自适应 CPU/GPU 分流')
     parser.add_argument('--ordered-depth', type=int, choices=DEPTHS, default=0,
                         help='跨候选预取窗口，0 沿用仅按州预取的版本')
     parser.add_argument('--ordered-streams', type=int, choices=STREAMS, default=3,

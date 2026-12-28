@@ -2,6 +2,7 @@
 #define NOMINMAX
 #include "ordered_runtime.hpp"
 #include "ordered_driver.hpp"
+#include "ordered_policy.hpp"
 #include "candidate_window.hpp"
 #include "../population/growth.hpp"
 #include <optional>
@@ -36,8 +37,18 @@ std::atomic<int> error{};
 enum class Mode : unsigned { off, cpu, verify, gpu, eager_verify, eager };
 Mode mode{};
 unsigned horizon{},stream_count=3;
-// 0 compact control, 1 resident, 2 rebase, 3 priority, 4 hybrid quote reuse.
+// 0 compact, 1 resident, 2 rebase, 3 priority, 4 mirror, 5 lean,
+// 6 fixed size gate, 7 size and per-thread feedback.
 unsigned pipeline{};
+bool lean() noexcept {return pipeline>=5;}
+bool refresh_enabled() noexcept {return pipeline>=2 && pipeline<=4;}
+thread_local Governor governor{};
+std::atomic<bool> backlogged{};
+bool can_forecast(unsigned n,U epoch) noexcept {
+    if(!lean())return true;
+    governor.reset_if_needed(epoch);
+    return governor.speculate(pipeline,n,backlogged.load(std::memory_order_relaxed));
+}
 HANDLE metrics=INVALID_HANDLE_VALUE;
 bool shadow() noexcept {return mode==Mode::verify || mode==Mode::eager_verify;}
 bool predict() noexcept {return mode==Mode::gpu || mode==Mode::verify;}
@@ -52,7 +63,9 @@ Count scores{},frames{},vectors{},decoded{},invalid{},empty{},duplicates{},reent
       windows{},candidates{},max_ahead{},visited{},predictions{},cross_sent{},cross_used{},
       cross_first{},first_ready{},first_total{},conflicts{},missed_slots{},saturated{},
       warm_prices{},warm_needs{},refs{},delta_only{},dense_bytes{},mirror_before{},mirror_after{},
-      refreshed{},rebase_hits{},delta_hits{},priority_sent{},priority_mixed{},edits{},patched{};
+      refreshed{},rebase_hits{},delta_hits{},priority_sent{},priority_mixed{},edits{},patched{},
+      cpu_small{},cpu_cold{},cpu_busy{},gpu_vectors{},probes{},transitions{},cpu_reads{},cpu_first{},
+      snapshot_ticks{},prediction_ticks{},enqueue_ticks{},dispatch_ticks{},suppressed{},accuracy_stops{},deadline_stops{},reopens{};
 LARGE_INTEGER frequency{};
 template<class T> T get(P p,unsigned offset) noexcept {
     return market::load_pod<T>(p+offset);
@@ -138,7 +151,17 @@ struct Context {
         for(unsigned j=0;j<n;++j){
             auto need=entries[j];
             auto& r=dst.rows[j];
-            if(!need || !snapshot(r.input,good,need,delta,state+0xce8,state+0xd88,goods,divisor))return false;
+            if(!need)return false;
+            if(lean()){
+                // Demand was zeroed once above, including every reserved and
+                // unused row. Preserve the bytewise comparison contract.
+                struct Cleared {
+                    Request& out;
+                    void begin(I div,unsigned count) noexcept {out.divisor=div;out.count=count;}
+                    void put(unsigned i,const Row& row) noexcept {out.rows[i]=row;}
+                } sink{r.input};
+                if(!read_rows(sink,good,need,delta,state+0xce8,state+0xd88,goods,divisor))return false;
+            }else if(!snapshot(r.input,good,need,delta,state+0xce8,state+0xd88,goods,divisor))return false;
             auto k=get<unsigned>(need,0x10);
             if(I(U(market::kFixedScale)-U(dst.access))>0 && k<get<unsigned>(state,0xb04)){
                 const auto data=get<const I*>(state,0xaf8);
@@ -274,7 +297,7 @@ struct Ticket { unsigned slot; U stamp; };
 struct Route {
     Ticket ticket{};
     Answer answer{};
-    bool valid{},available{},predicted{},from_list{};
+    bool valid{},available{},predicted{},from_list{},missed{};
     U origin{};
 };
 
@@ -327,6 +350,10 @@ bool reserve(const Item& item,U epoch,Route& dst,bool& send,bool from_list=false
 bool read_ready(Route& route,const Item& item,U epoch) noexcept {
     if(!route.valid)return false;
     if(route.available)return true;
+    if(lean()){
+        if(route.missed)return false;
+        route.missed=true;
+    }
     auto& cell=cache[route.ticket.slot];
     if(!TryAcquireSRWLockShared(&cell.lock))return false;
     if(cell.state==Cell::complete && cell.stamp==route.ticket.stamp &&
@@ -410,7 +437,7 @@ DWORD WINAPI worker(void*){
     std::optional<Stream> lanes[max_lanes];
     Flight flights[max_lanes]{};
     for(unsigned k=0;k<stream_count;++k)
-        if(!lanes[k].emplace(driver,api).init(pipeline!=0,pipeline==4)){fail(driver.error);return 0;}
+        if(!lanes[k].emplace(driver,api).init(pipeline!=0,pipeline>=4)){fail(driver.error);return 0;}
     enabled=true;
     unsigned cursor=0;
     U sequence=0,last=0;
@@ -429,6 +456,7 @@ DWORD WINAPI worker(void*){
                 else last=flight.sequence;
                 progress=true;
             }
+            const auto start=now();
             const auto n=collect(lane,flight,cursor,sequence);
             if(n){
                 flight.sequence=++sequence;
@@ -441,6 +469,7 @@ DWORD WINAPI worker(void*){
                     delta_only+=d.delta_only;dense_bytes+=d.dense;
                     edits+=p.edits;patched+=p.price_writes+p.need_writes;
                 }
+                dispatch_ticks+=now()-start;
                 upload_bytes+=lane.upload;
                 ++batches;max_count(maximum,n);
                 ++depth;
@@ -449,6 +478,7 @@ DWORD WINAPI worker(void*){
         }
         max_count(peak,depth);
         if(progress && depth==stream_count)++saturated;
+        if(pipeline==7 && progress)backlogged.store(depth==stream_count,std::memory_order_relaxed);
         if(progress)continue;
         if(depth){SwitchToThread();continue;}
         sleeping.exchange(true,std::memory_order_acq_rel);
@@ -491,7 +521,8 @@ struct Frame {
     Route routes[width]{};
     U epoch{};
     Order order{};
-    bool market{},inside{},valid{};
+    bool market{},inside{},valid{},native{};
+    unsigned reads{},initial{},served{},attempts{},correct{};
 };
 thread_local Frame* frame{};
 thread_local bool in_score{},in_estimate{};
@@ -509,7 +540,7 @@ constexpr unsigned trace_rows=2,trace_count=8192;
 struct Trace {
     SRWLOCK lock{};
     U key{},epoch{};
-    unsigned n{},seen{},state_id{},goods[trace_rows]{};
+    unsigned n{},seen{},state_id{},goods[trace_rows]{},group_size{};
     Confidence confidence{0};
     Item items[trace_rows]{};
 };
@@ -529,11 +560,11 @@ void remember(const Frame& f) noexcept {
     }else{
         bool same=false;
         for(unsigned i=0;i<n && i<t.n;++i)
-            if(pipeline>=2 ? (t.goods[i]==f.ids[i] && same_change(t.items[i],f.items[i]))
+            if(refresh_enabled() ? (t.goods[i]==f.ids[i] && same_change(t.items[i],f.items[i]))
                            : !std::memcmp(t.items+i,f.items+i,sizeof(Item)))same=true;
         t.confidence.train(same);
     }
-    ++t.seen;t.n=n;
+    ++t.seen;t.n=n;t.group_size=f.count;
     t.state_id=get<unsigned>(f.state,8);
     std::memcpy(t.goods,f.ids,n*sizeof(unsigned));
     std::memcpy(t.items,f.items,n*sizeof(Item));
@@ -562,17 +593,19 @@ void ahead(const Pool& w,unsigned i,bool& send) noexcept {
     const U key=w.keys[i];
     auto& t=traces[key&(trace_count-1)];
     if(!TryAcquireSRWLockShared(&t.lock))return;
-    if(t.key==key && t.epoch==w.epoch && t.n &&
+    if(t.key==key && t.epoch==w.epoch && t.n && can_forecast(t.group_size,w.epoch) &&
        (t.confidence.predict() || (t.seen&15)==0)){
+        const auto start=now();
         ++predictions;
         for(unsigned j=0;j<t.n;++j){
             Route hint{};
-            if(pipeline>=2){
+            if(refresh_enabled()){
                 Item guess=t.items[j];
                 refresh(guess,t.state_id,t.goods[j],w.epoch);
                 reserve(guess,w.epoch,hint,send,false,w.token(i));
             }else reserve(t.items[j],w.epoch,hint,send,false,w.token(i));
         }
+        prediction_ticks+=now()-start;
     }
     ReleaseSRWLockShared(&t.lock);
 }
@@ -687,6 +720,7 @@ void* WINAPI on_country(P context,P owner) {
         const auto ids=get<P>(owner,0xd90);
         const auto n=get<unsigned>(owner,0xd9c);
         if(type && ids && n && n<=4096){
+            const auto start=now();
             ++countries;
             states+=n;
             bool send=false;
@@ -708,6 +742,7 @@ void* WINAPI on_country(P context,P owner) {
                 ReleaseSRWLockShared(&h.lock);
             }
             if(send)notify();
+            prediction_ticks+=now()-start;
         }
     }
     return country(context,owner);
@@ -716,8 +751,24 @@ void* WINAPI on_country(P context,P owner) {
 void speculate(Prediction& p) noexcept {
     auto& h=history[p.tag&2047];
     if(!TryAcquireSRWLockShared(&h.lock))return;
-    if(eligible(h,p.tag,p.epoch)){
+    const bool candidate_hint=eligible(h,p.tag,p.epoch);
+    const bool allowed=candidate_hint && can_forecast(h.n,p.epoch);
+    if(candidate_hint && !allowed)++suppressed;
+    if(allowed){
         p.n=h.n;
+        if(lean()){
+            // A forecast only carries a ticket to a cell; the real order
+            // must independently reserve and match the full input.
+            bool send=false;
+            for(unsigned j=0;j<h.n;++j){
+                p.ids[j]=h.ids[j];
+                reserve(h.items[j],p.epoch,p.routes[j],send,false,0,true);
+            }
+            ReleaseSRWLockShared(&h.lock);
+            ++forecasts;predicted+=p.n;
+            if(send)notify();
+            return;
+        }
         std::memcpy(p.items,h.items,p.n*sizeof(Item));
         std::memcpy(p.ids,h.ids,p.n*sizeof(unsigned));
     }
@@ -739,11 +790,16 @@ void train(const Frame& f,bool matched) noexcept {
     auto& h=history[p.tag&2047];
     if(!TryAcquireSRWLockExclusive(&h.lock))return;
     if(h.tag!=p.tag || h.epoch!=f.epoch){
-        h.tag=p.tag;h.epoch=f.epoch;h.confidence={};h.observations=0;
+        h.tag=p.tag;h.epoch=f.epoch;h.confidence={};h.observations=0;h.n=0;
     } else if(p.n)h.confidence.train(matched);
-    ++h.observations;h.n=f.count;
-    std::memcpy(h.items,f.items,f.count*sizeof(Item));
-    std::memcpy(h.ids,f.ids,f.count*sizeof(unsigned));
+    ++h.observations;
+    // Exact ticket hits already have a reusable trace. A different producer
+    // may have trained it meanwhile, but that too is only a prediction.
+    if(!(lean() && matched && h.n==f.count)){
+        h.n=f.count;
+        std::memcpy(h.items,f.items,f.count*sizeof(Item));
+        std::memcpy(h.ids,f.ids,f.count*sizeof(unsigned));
+    }
     ReleaseSRWLockExclusive(&h.lock);
     ++trained;
 }
@@ -762,7 +818,9 @@ void* WINAPI on_score(void* out,unsigned kind,P a,P b,P c,P d,P e,P f) {
     p.epoch=session_reset::generation();
     prediction=&p;
     ++scores;
+    const auto start=now();
     speculate(p);
+    prediction_ticks+=now()-start;
     return score(out,kind,a,b,c,d,e,f);
 }
 
@@ -785,6 +843,16 @@ void* WINAPI on_estimate(void* out,P args,void* breakdown) {
     frame=&f;
     void* result=estimate(out,args,breakdown);
     if(f.valid && f.order.stage!=Order::Stage::first)++order_errors;
+    if(f.native){
+        cpu_reads+=f.reads;cpu_first+=f.initial;
+    }else if(pipeline==7 && f.valid && current(f.epoch) &&
+             governor.bin(f.count).observe(f.count,f.initial,f.served,f.attempts,f.correct)){
+        ++transitions;
+        const auto& policy=governor.bin(f.count);
+        if(!policy.blocked)++reopens;
+        else if(policy.inaccurate)++accuracy_stops;
+        else ++deadline_stops;
+    }
     return result;
 }
 
@@ -797,6 +865,20 @@ bool prepare_vector(Frame& f, P map) noexcept {
     auto list=get<P const*>(map,0x240-0xf0);
     if(!list || f.state!=get<P>(f.args,0) || (get<int>(f.args,0x18)==0)!=f.market)return false;
     f.delta=map;f.count=n;
+    if(lean()){
+        governor.reset_if_needed(f.epoch);
+        const auto path=governor.select(pipeline,n,backlogged.load(std::memory_order_relaxed));
+        if(path==Path::probe)++probes;
+        if(path!=Path::device && path!=Path::probe){
+            // No traversal, cache mutation or asynchronous submission here.
+            f.native=true;
+            if(path==Path::small)++cpu_small;
+            else if(path==Path::cold)++cpu_cold;
+            else ++cpu_busy;
+            return false;
+        }
+    }
+    const auto start=now();
     Context ctx;
     if(!ctx.load(f.state,f.market))return false;
     for(unsigned i=0;i<n;++i){
@@ -805,11 +887,15 @@ bool prepare_vector(Frame& f, P map) noexcept {
         f.ids[i]=get<unsigned>(g,0x10);
         for(unsigned j=0;j<i;++j)if(f.ids[i]==f.ids[j]){++duplicates;return false;}
         auto& item=f.items[i];
-        item={};
+        if(!lean())item={};
+        else if(!f.market)item.demand={};
         if(!ctx.prices(g,map,map+0x50,item.price))return false;
         if(f.market && !ctx.demand(g,map,item.demand))return false;
     }
     if(!current(f.epoch))return false;
+    const auto built=now();
+    snapshot_ticks+=built-start;
+    ++gpu_vectors;
     const auto* p=prediction;
     bool same=p && p->n==n && p->epoch==f.epoch && p->tag==make_tag(get<unsigned>(f.state,8),get<P>(f.args,8));
     bool send=false,matched_delta=same;
@@ -822,6 +908,19 @@ bool prepare_vector(Frame& f, P map) noexcept {
             while(index<p->n && f.ids[i]!=p->ids[index])++index;
         }
         const bool comparable=p && p->epoch==f.epoch && index<p->n && f.ids[i]==p->ids[index];
+        if(lean()){
+            reserve(f.items[i],f.epoch,route,send);
+            if(p && p->n)++f.attempts;
+            if(comparable && route.valid && p->routes[index].valid &&
+               route.ticket.slot==p->routes[index].ticket.slot &&
+               route.ticket.stamp==p->routes[index].ticket.stamp){
+                ++right;++f.correct;route.predicted=true;
+            }else{
+                if(p && p->n)++wrong;
+                same=false;
+            }
+            continue;
+        }
         if(comparable && !std::memcmp(&f.items[i],&p->items[index],sizeof(Item))){
             ++right;
             route=p->routes[index];route.predicted=route.valid;
@@ -838,7 +937,8 @@ bool prepare_vector(Frame& f, P map) noexcept {
         if(!route.valid)reserve(f.items[i],f.epoch,route,send);
     }
     if(send)notify();
-    train(f,pipeline>=2?matched_delta:same);
+    enqueue_ticks+=now()-built;
+    train(f,refresh_enabled()?matched_delta:same);
     if(horizon)remember(f);
     decoded+=n;
     if(n>1)++multi;
@@ -855,7 +955,7 @@ Byte* WINAPI on_scale(Byte* map,I factor) {
     f->order={};
     auto t=now();
     f->valid=prepare_vector(*f,map);
-    if(!f->valid && get<unsigned>(map,0x24c-0xf0))++invalid;
+    if(!f->valid && !f->native && get<unsigned>(map,0x24c-0xf0))++invalid;
     capture_ticks+=now()-t;
     f->inside=false;
     return result;
@@ -874,10 +974,10 @@ bool retire_price(Frame& f,bool first,P state,P good,P num,P den,I& v) noexcept 
     const auto i=f.order.index;
     if(good!=f.goods[i])return f.order.stop();
     ++active_values;
-    if(first)++first_total;
+    if(first){++first_total;++f.initial;}
     auto& route=f.routes[i];
     const bool full_answer=read_ready(route,f.items[i],f.epoch);
-    if(!full_answer && (pipeline!=4 || !reuse_price(f.items[i].price,f.epoch,first,v))){
+    if(!full_answer && (pipeline<4 || !reuse_price(f.items[i].price,f.epoch,first,v))){
         if(!route.valid)++missed_slots;
         ++too_late;return false;
     }
@@ -888,7 +988,7 @@ bool retire_price(Frame& f,bool first,P state,P good,P num,P den,I& v) noexcept 
         ++stale;return f.order.stop();
     }
     if(!full_answer){
-        if(first){++mirror_before;++first_ready;}
+        if(first){++mirror_before;++first_ready;++f.served;}
         else ++mirror_after;
         return true;
     }
@@ -896,7 +996,7 @@ bool retire_price(Frame& f,bool first,P state,P good,P num,P den,I& v) noexcept 
     if(route.from_list)++prefetch_hits;
     if(route.origin)++cross_used;
     if(first){
-        ++first_ready;
+        ++first_ready;++f.served;
         if(visit && route.origin==visit->token)++cross_first;
     }
     v=first?route.answer.before:route.answer.after;
@@ -905,6 +1005,10 @@ bool retire_price(Frame& f,bool first,P state,P good,P num,P den,I& v) noexcept 
 I* WINAPI on_value(P state,I* out,P good,P num,P den) {
     auto* f=frame;
     const auto site=__builtin_return_address(0);
+    if(f && f->native && !f->inside && out && (site==image+0xc8774f || site==image+0xc87796)){
+        ++f->reads;
+        if(site==image+0xc8774f)++f->initial;
+    }
     if(!f || !f->valid || f->inside || !out ||
        (site!=image+0xc8774f && site!=image+0xc87796))
         return price_fn(state,out,good,num,den);
@@ -954,6 +1058,7 @@ bool retire_market(Frame& f,P good,P state,P map,P orig,P state_map,I& value) no
 
 I* WINAPI on_market(I* out,P good,P state,P map,P orig,P state_map) {
     auto* f=frame;
+    if(f && f->native && !f->inside && out && __builtin_return_address(0)==image+0xc877e6)++f->reads;
     if(!f || !f->valid || f->inside || !out || __builtin_return_address(0)!=image+0xc877e6)
         return market_fn(out,good,state,map,orig,state_map);
     f->inside=true;
@@ -997,7 +1102,7 @@ bool prepare(Byte* base,bool selected) noexcept {
         }
         value=parsed;return true;
     };
-    if(!option(L"V3PERF_ORDERED_PIPELINE",pipeline) || pipeline>4 || (pipeline && !predict()) ||
+    if(!option(L"V3PERF_ORDERED_PIPELINE",pipeline) || pipeline>7 || (pipeline && !predict()) ||
        !option(L"V3PERF_ORDERED_DEPTH",horizon) || !valid_depth(horizon) ||
        !option(L"V3PERF_ORDERED_STREAMS",stream_count) || !valid_lanes(stream_count) ||
        (horizon && !predict()) || (mode==Mode::cpu && stream_count!=3))return false;
@@ -1052,7 +1157,7 @@ bool prepare(Byte* base,bool selected) noexcept {
            !hook(0x16bc800,on_dispatch<true>,full) ||
            !hook(0x167f6b0,on_candidate,candidate))return false;
     }
-    return (!predict() || (hook(0x166b2d0,on_country,country) && hook(0x164d390,on_score,score))) && hook(0xc86710,on_estimate,estimate) &&
+    return (!predict() || ((lean() || hook(0x166b2d0,on_country,country)) && hook(0x164d390,on_score,score))) && hook(0xc86710,on_estimate,estimate) &&
         hook(0x148b700,on_scale,scale) && hook(0xdbbba0,on_value,price_fn) &&
         hook(0x1043ce0,on_market,market_fn);
 }
@@ -1090,7 +1195,10 @@ std::size_t summary(char* buf,std::size_t cap) noexcept {
         "sent_cross=%llu used_cross=%llu first_cross=%llu first_ready=%llu first_total=%llu "
         "conflicts=%llu no_slot=%llu saturated=%llu pipeline=%u warm_prices=%llu warm_needs=%llu "
         "refs=%llu delta_only=%llu dense=%llu mirror_before=%llu mirror_after=%llu refreshed=%llu "
-        "rebase_hits=%llu delta_hits=%llu urgent=%llu mixed=%llu edits=%llu patches=%llu\n",
+        "rebase_hits=%llu delta_hits=%llu urgent=%llu mixed=%llu edits=%llu patches=%llu "
+        "small=%llu cold=%llu busy_cpu=%llu gpu_vectors=%llu probes=%llu transitions=%llu "
+        "cpu_reads=%llu cpu_first=%llu suppressed=%llu snapshot_us=%llu predict_us=%llu "
+        "enqueue_us=%llu dispatch_us=%llu acc_stops=%llu time_stops=%llu reopen=%llu\n",
         unsigned(mode),error.load(),scores.load(),frames.load(),vectors.load(),decoded.load(),multi.load(),
         invalid.load(),empty.load(),duplicates.load(),reentered.load(),forecasts.load(),predicted.load(),
         right.load(),wrong.load(),used_early.load(),trained.load(),skipped.load(),enqueued.load(),computed.load(),
@@ -1105,12 +1213,16 @@ std::size_t summary(char* buf,std::size_t cap) noexcept {
         conflicts.load(),missed_slots.load(),saturated.load(),pipeline,warm_prices.load(),warm_needs.load(),
         refs.load(),delta_only.load(),dense_bytes.load(),mirror_before.load(),mirror_after.load(),
         refreshed.load(),rebase_hits.load(),delta_hits.load(),priority_sent.load(),priority_mixed.load(),
-        edits.load(),patched.load());
+        edits.load(),patched.load(),cpu_small.load(),cpu_cold.load(),cpu_busy.load(),gpu_vectors.load(),
+        probes.load(),transitions.load(),cpu_reads.load(),cpu_first.load(),suppressed.load(),
+        snapshot_ticks.load()*1000000/U(frequency.QuadPart),prediction_ticks.load()*1000000/U(frequency.QuadPart),
+        enqueue_ticks.load()*1000000/U(frequency.QuadPart),dispatch_ticks.load()*1000000/U(frequency.QuadPart),
+        accuracy_stops.load(),deadline_stops.load(),reopens.load());
     return n>0 && size_t(n)<cap ? size_t(n):0;
 }
 void report() noexcept {
     if(metrics==INVALID_HANDLE_VALUE)return;
-    char line[2048];
+    char line[3072];
     auto n=std::snprintf(line,sizeof(line),"pid=%lu ms=%llu epoch=%llu active=%u ",
                         GetCurrentProcessId(),GetTickCount64(),session_reset::generation(),unsigned(enabled.load()));
     if(n<=0 || size_t(n)>=sizeof(line))return;

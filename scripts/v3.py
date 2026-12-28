@@ -43,7 +43,7 @@ ORDERED = {'cpu': 1, 'verify': 2, 'gpu': 3, 'eager-verify': 4, 'eager': 5}
 
 DEPTHS = (0, 8, 16, 32, 64)
 STREAMS = (3, 4, 6, 8)
-PIPELINES = ('plain', 'resident', 'forecast', 'priority', 'hybrid')
+PIPELINES = ('plain', 'resident', 'forecast', 'priority', 'hybrid', 'lean', 'size', 'adaptive')
 
 
 def validate_ordered(mode, traced, cuda_capture, live_market, device, jobs, *studies, depth=0, streams=3,

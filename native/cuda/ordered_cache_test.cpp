@@ -3,6 +3,31 @@
 #include <thread>
 
 namespace v3::cuda_market::ordered {
+void exercise_policy(){
+    Governor g;
+    g.reset_if_needed(19);
+    assert(g.select(5,1,true)==Path::device);
+    assert(g.select(6,2,false)==Path::small && g.select(6,3,true)==Path::device);
+    assert(g.select(7,1,false)==Path::small && !g.speculate(7,1,false));
+    auto& b=g.bin(3);
+    assert(!b.observe(3,31,30,10,1) && !b.blocked);
+    assert(b.observe(3,1,1,0,0) && b.blocked && b.inaccurate); // high readiness, wrong forecasts
+    for(int k=0;k<7;++k)assert(g.select(7,3,false)==Path::cold);
+    assert(g.speculate(7,3,false) && g.select(7,3,false)==Path::probe);
+    assert(!b.observe(3,32,12,16,15) && b.blocked); // below recovery threshold
+    assert(b.observe(3,32,16,12,8) && !b.blocked);
+    assert(g.bin(2).observe(2,32,3,20,18)); // correct forecasts, missed deadlines
+    assert(!g.bin(2).inaccurate);
+    assert(g.select(7,3,false)==Path::device && g.select(7,2,false)==Path::cold);
+    for(unsigned i=0;i<7;++i)assert(g.select(7,8,true)==Path::congested);
+    assert(g.select(7,8,true)==Path::device);
+    g.reset_if_needed(19);
+    assert(g.bin(2).blocked);
+    g.reset_if_needed(20);
+    assert(!g.bin(2).blocked && g.select(7,2,false)==Path::device);
+    assert(g.bin(4).observe(4,32,0,0,0));
+    assert(g.bin(5).blocked && !g.bin(6).blocked);
+}
 void exercise_cursor(){
     Horizon h;
     assert(!h.reset(49,0) && !h.reset(129,16) && !h.reset(0,32) && !h.reset(1,9));
@@ -117,12 +142,25 @@ void exercise_cache(){
     assert(reserve(future,epoch+1,first,signal,false,17));
     assert(collect(lane,flight,pos)==2 && priority_mixed==1);
     assert(lane.keys[0].price.local.den==40 && lane.keys[1].price.local.den==44);
+    // A trace displaced after dispatch cannot keep the prior record's rows
+    // when its matching ticket is trained under a different tag.
+    pipeline=7;
+    Prediction prediction_a;
+    prediction_a.tag=123;prediction_a.epoch=epoch+1;
+    prediction=&prediction_a;
+    Frame frame_a;
+    frame_a.epoch=epoch+1;frame_a.count=1;frame_a.ids[0]=77;frame_a.items[0]=y;
+    history[123].tag=456;history[123].n=1;history[123].epoch=epoch+1;
+    train(frame_a,true);
+    assert(history[123].tag==123 && history[123].ids[0]==77);
+    prediction=nullptr;
     lane.results=nullptr;
     assert(VirtualFree(image,0,MEM_RELEASE));
     image=nullptr;
 }
 }
 int main(){
+    v3::cuda_market::ordered::exercise_policy();
     v3::cuda_market::ordered::exercise_cursor();
     v3::cuda_market::ordered::exercise_cache();
     std::puts("PASS ordered cache: duplicate, hash collision, stale reply, MP bypass and concurrent hits");
