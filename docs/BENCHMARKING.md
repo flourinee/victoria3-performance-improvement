@@ -60,6 +60,18 @@ python -B scripts/market_reuse.py .local/cuda/engine.csv.market
 - 使用 `./build.ps1 -PostStudy` 编译 CPU 候选。调用 `python -B scripts/benchmark.py tuned --save "<存档>" --game-dir "<隔离游戏目录>" --user-dir "<无 Mod 设置>" --post-study 0`。保持 DLL 不变，依次将末尾选项设为 0、1、2、3、3、2、1、0。0 为同构建关闭实验，1 仅跳过无待处理项的 AI 散列表，2 仅调整修正值分块，3 同时开启。检查退出记录的掩码、空处理数和转回原函数次数，并用原有 modifier_changes 核对分块触发。
 - 使用 `./build.ps1 -ProducerWindow` 编译观察器。把上述命令的 `--post-study 0` 换为 `--producer-window clock` 和 `--producer-window values`，分别核对间隔及数值。退出摘要写入 run.json 的 study_counters。直方图分为小于 10 微秒、10 至不足 100 微秒和至少 100 微秒。诊断模式不能用于速度比较，未初始化 CUDA 或将数值写回游戏。
 
+### 修正值、AI 查找和上层批量实验
+
+`./build.ps1 -ScopeStudy` 生成独立测试包。与其他编译实验互斥。通过标准部署脚本装入无 Mod 隔离目录，保持相同 DLL，依次以 `--scope-study 4` 诊断和 `0 1 2 3 3 2 1 0` 测速。0 为同构建对照，1 为修正值登记首槽查找，2 为 AI 同步条目预检查，3 同时开启。每轮都要核对文件哈希、输入、会话、错误多重集和检查点，启用相同的显存记录。
+
+~~~powershell
+python -B scripts/benchmark.py tuned --save "<存档>" --game-dir "<隔离游戏目录>" --user-dir "<无 Mod 设置>" --scope-study 4
+~~~
+
+审计档中两层登记都调用原生插入函数，AI 也完整执行原同步函数。检查 run.json 中的 study_counters 和 scope_details。错误登记命中、可跳过的 AI 处理出现变更、记录溢出、任务归属冲突或工作量不符时，不能接受覆盖结论。审计档不能参与速度排名。计时档中的 direct 与 group_hits 采用每线程 256 项一批的计数，退出时不足一批的尾项不计入。不要用计时档计数替代审计档精确计数。
+
+投资池必须按当前具体派发对象区分，并在原生汇合后结束。直接调用与工作线程回调都要覆盖，保留第五个参数，否则会改变模拟结果。若保存失败、记录不完整或检查点与基准不符，保留失败证据并重跑。详细结果见[本机审计](RESULTS.md#标脏登记同步查找和国家级批量)。
+
 ### 人口数值实验
 
 `-LiveMarket` 构建可在完整订单模式下附加 `--pop-jobs`。默认值 0，只计算市场。选择职业资格用 1，迁移份额用 2，政治运动支持度用 4，组合时相加。7 同时启用三者。原版、普通启动、多人游戏、CPU 对照和基础订单模式均不启用人口 CUDA。单机自选档先验证再计时，两个命令各自启动一个进程。
