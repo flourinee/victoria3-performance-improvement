@@ -1,0 +1,8 @@
+#pragma once
+#include <cstdint>
+#include <cstddef>
+namespace v3::cuda_market::ordered {
+bool prepare(unsigned char* base,bool selected) noexcept;
+void start() noexcept;
+std::size_t summary(char* buf,std::size_t cap) noexcept;
+}

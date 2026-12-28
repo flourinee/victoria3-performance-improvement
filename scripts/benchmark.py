@@ -22,7 +22,7 @@ import vram
 from benchmark_errors import ErrorHistory
 from benchmark_install import resolve_exe, verify_install
 from benchmark_save import custom_window, read_date
-from v3 import ALLOCATOR, EXE_HASH, LOCAL, TASK_MODE, check_game, digest, launch
+from v3 import ALLOCATOR, EXE_HASH, LOCAL, ORDERED, TASK_MODE, check_game, digest, launch, validate_ordered
 
 INPUT_HASH = 'd2f452420f2614053acde7f2a2fd8181d83923050d000a1b78e6f1ec807aee39'
 START = dt.datetime(1894, 2, 1)
@@ -403,7 +403,11 @@ def prepare_custom(save, user_dir, folder):
 def replay(profile, navy_copy=False, *, vulkan=False, late=False, war=None, year=None,
            game_dir=None, save=None, user_dir=None, visible=False, cuda_capture=False,
            live_market=None, market_device=0, vram_stats=False, min_free_vram_mib=6144,
-           pop_jobs=0, post_study=None, producer_window=None, scope_study=None):
+           pop_jobs=0, post_study=None, producer_window=None, scope_study=None, ordered_batch=None):
+    validate_ordered(ordered_batch, profile == 'tuned' and save is not None, cuda_capture, live_market,
+                     market_device, pop_jobs, post_study, producer_window, scope_study)
+    if ordered_batch is not None:
+        vram_stats = True
     if scope_study is not None:
         if (type(scope_study) is not int or scope_study not in range(5) or
                 post_study is not None or producer_window is not None):
@@ -447,6 +451,8 @@ def replay(profile, navy_copy=False, *, vulkan=False, late=False, war=None, year
         meta['mods_sha256'] = mod_digest(content)
     if cuda_capture:
         meta['cuda_capture'] = True
+    if ordered_batch is not None:
+        meta['ordered_batch'] = ordered_batch
     if scope_study is not None:
         meta['scope_study'] = scope_study
     if post_study is not None:
@@ -624,7 +630,8 @@ def run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing):
                       visible=meta['visible'], cuda_capture=meta.get('cuda_capture', False),
                       live_market=meta.get('live_market'), market_device=meta.get('market_device', 0),
                       pop_jobs=meta.get('pop_jobs', 0), post_study=meta.get('post_study'),
-                      producer_window=meta.get('producer_window'), scope_study=meta.get('scope_study'))
+                      producer_window=meta.get('producer_window'), scope_study=meta.get('scope_study'),
+                      ordered_batch=meta.get('ordered_batch'))
         meta.update(pid=game.pid, exit_code=None, error_log_sha256=[])
         print(folder, game.pid, flush=True)
         command = game.cmdline()
@@ -671,6 +678,12 @@ def run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing):
             raise RuntimeError('未生成市场样本，请核对 -TaskTiming 构建及输出路径')
         if 'post_study' in meta or 'producer_window' in meta or 'scope_study' in meta:
             meta['study_counters'] = study_evidence(snapshot, game.pid, meta)
+        if 'ordered_batch' in meta:
+            rows = [s for lines in runtime_records(snapshot, game.pid) if 'reason=session_exit' in lines
+                    for s in lines if s.startswith('[ordered] ')]
+            if len(rows) != 1 or not rows[0].startswith(f"[ordered] mode={ORDERED[meta['ordered_batch']]} "):
+                raise ValueError('Missing or conflicting ordered execution evidence')
+            meta['ordered_counters'] = rows[0]
         # Only seal a successful run once all post-run checks have passed.
         record_exit(folder, meta, history, exit_code)
     except BaseException as error:
@@ -714,6 +727,8 @@ if __name__ == '__main__':
     parser.add_argument('profile', choices=['base', 'tuned'])
     parser.add_argument('--navy-copy', action='store_true')
     study = parser.add_mutually_exclusive_group()
+    study.add_argument('--ordered-batch', choices=ORDERED,
+                       help='仅 -OrderedBatch。价格和市场差额批处理，verify 模式仅校验')
     study.add_argument('--scope-study', type=int, choices=range(5),
                        help='仅 -ScopeStudy。0 对照，1 修正值，2 AI，3 合开，4 只做诊断')
     study.add_argument('--post-study', type=int, choices=range(4),

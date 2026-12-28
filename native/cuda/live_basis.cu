@@ -66,3 +66,12 @@ extern "C" __global__ void project_market_orders(const mp::Packet* p,const mp::B
     auto* pairs=reinterpret_cast<Pair*>(out+p->count);
     for(unsigned j=0;j<h.count;++j)pairs[h.first+j]={b.rows[j].clamped,b.rows[j].next};
 }
+
+#ifdef V3_ORDERED_BATCH
+#include "ordered_values.hpp"
+namespace ordered=v3::cuda_market::ordered;
+extern "C" __global__ void score_orders(const ordered::Header* input,ordered::Answer* output,unsigned count) {
+    const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i<count)output[i]=ordered::project(input,count,i);
+}
+#endif

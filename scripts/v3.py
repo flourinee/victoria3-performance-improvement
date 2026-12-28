@@ -38,8 +38,20 @@ def check_game(exe):
         raise RuntimeError('已有 V3 进程，未启动或修改任何游戏。')
 
 
+ORDERED = {'cpu': 1, 'verify': 2, 'gpu': 3, 'eager-verify': 4, 'eager': 5}
+
+
+def validate_ordered(mode, traced, cuda_capture, live_market, device, jobs, *studies):
+    if mode is not None and (mode not in ORDERED or not traced or cuda_capture or live_market
+                             or device != 0 or jobs or any(s is not None for s in studies)):
+        raise ValueError('Ordered batch requires a separate tuned single-player test on device 0')
+
+
 def launch(exe, *, tuned=True, test_args=(), trace=None, visible=False, cuda_capture=False,
-           live_market=None, market_device=0, pop_jobs=0, post_study=None, producer_window=None, scope_study=None):
+           live_market=None, market_device=0, pop_jobs=0, post_study=None, producer_window=None, scope_study=None,
+           ordered_batch=None):
+    validate_ordered(ordered_batch, tuned and test_args and trace, cuda_capture, live_market,
+                     market_device, pop_jobs, post_study, producer_window, scope_study)
     if scope_study is not None:
         if (type(scope_study) is not int or scope_study not in range(5) or
                 post_study is not None or producer_window is not None):
@@ -62,6 +74,7 @@ def launch(exe, *, tuned=True, test_args=(), trace=None, visible=False, cuda_cap
     check_game(exe)
     cmd = [str(exe), *test_args]
     env = os.environ.copy()
+    env.pop('V3PERF_ORDERED_BATCH', None)
     env.pop('V3PERF_POP_JOBS', None)
     env.pop('V3PERF_SCOPE_STUDY', None)
     env.pop('V3PERF_POST_STUDY', None)
@@ -86,6 +99,8 @@ def launch(exe, *, tuned=True, test_args=(), trace=None, visible=False, cuda_cap
         env['TMP'] = env['TEMP'] = str(LOCAL)
         if tuned and trace:
             env['V3PERF_TEST_TRACE'] = str(trace)
+            if ordered_batch is not None:
+                env['V3PERF_ORDERED_BATCH'] = str(ORDERED[ordered_batch])
             if scope_study is not None:
                 env['V3PERF_SCOPE_STUDY'] = str(scope_study)
             if post_study is not None:

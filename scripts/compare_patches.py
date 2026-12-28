@@ -78,6 +78,8 @@ def enabled_run(folder, kind, builds):
         raise ValueError("Require a rendered, enabled, no-Mod run with worker evidence")
     stats.update(window_times(folder, stats))
     stats['backend'] = live_stats.inspect(folder, meta)
+    if 'ordered_batch' in meta:
+        stats['backend']['ordered_batch'] = meta['ordered_batch']
     if 'scope_study' in meta:
         if not meta.get('study_counters', '').startswith(f"[scope_study] mode={meta['scope_study']} "):
             raise ValueError('Wrong scope experiment counters')
@@ -147,7 +149,8 @@ def series(folders, builds, order="abba", backend_pair=None):
                 if (pair_device is None or live.get('device') != pair_device or
                         live.get('pop_jobs') or 'post_study' in live or 'scope_study' in live):
                     raise ValueError('Pipeline comparison requires one device and market-only runs')
-        backend = (live.get('backend'), live.get('device'), live.get('pop_jobs', 0), live.get('post_study'), live.get('scope_study'))
+        backend = (live.get('backend'), live.get('device'), live.get('pop_jobs', 0),
+                   live.get('post_study'), live.get('scope_study'), live.get('ordered_batch'))
         if backends.setdefault(kind, backend) != backend:
             raise ValueError('Changing backend within series')
         # Reject accidental re-use even if an archive was copied to another directory.

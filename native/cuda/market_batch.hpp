@@ -11,7 +11,8 @@ namespace v3::cuda_market {
 
 // All products go through the engine-compatible fixed-point primitives.
 // Only the two weight arrays are private to the evaluating thread.
-V3_BATCH_HD inline Result evaluate(const Request& q) noexcept {
+template<class Rows>
+V3_BATCH_HD inline Result evaluate_rows(const Rows& q) noexcept {
     using namespace market;
     I before[max_rows], after[max_rows];
     U sum0 = 0, sum1 = 0;
@@ -49,5 +50,6 @@ V3_BATCH_HD inline Result evaluate(const Request& q) noexcept {
     }
     return out;
 }
+V3_BATCH_HD inline Result evaluate(const Request& q) noexcept { return evaluate_rows(q); }
 #undef V3_BATCH_HD
 } // namespace v3::cuda_market

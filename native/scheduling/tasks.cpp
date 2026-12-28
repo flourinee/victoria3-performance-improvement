@@ -7,6 +7,9 @@
 #include <cstdio>
 #include <cstring>
 #include "queue.hpp"
+#ifdef V3_ORDERED_BATCH
+#include "../cuda/ordered_runtime.hpp"
+#endif
 #include "features.hpp"
 #ifdef V3_LIVE_MARKET
 #include "../cuda/live_market.hpp"
@@ -398,6 +401,10 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
     if (!failed_module && !v3::post_study::prepare(image, player && record))
         failed_module = "prepare_post_study";
 #endif
+#ifdef V3_ORDERED_BATCH
+    if (!failed_module && !v3::cuda_market::ordered::prepare(image,player && record))
+        failed_module = "prepare_ordered_batch";
+#endif
     if (!failed_module && policy &&
         (hook_st = MH_CreateHook(entry, reinterpret_cast<void*>(notify_batch),
                                  reinterpret_cast<void**>(&original))) != MH_OK)
@@ -431,6 +438,9 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
     }
     active_extensions.store(extensions, std::memory_order_release);
     v3::migration::activate_lookup();
+#ifdef V3_ORDERED_BATCH
+    v3::cuda_market::ordered::start();
+#endif
 #ifdef V3_LIVE_MARKET
     if (record && mode == feature::player) v3::market_delta_fast::start_live();
 #endif
@@ -587,6 +597,9 @@ extern "C" __declspec(dllexport) size_t WINAPI V3FormatDiagSummary(char* buf, si
 #endif
 #ifdef V3_SCOPE_STUDY
     n += v3::scope_study::summary(buf + n, cap - n);
+#endif
+#ifdef V3_ORDERED_BATCH
+    n += v3::cuda_market::ordered::summary(buf+n,cap-n);
 #endif
     n += v3::mp_gui_diag::format_summary(buf + n, cap - n, reset_window != FALSE);
 #ifdef V3_PROFILE

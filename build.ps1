@@ -1,6 +1,6 @@
 param([switch]$TaskTiming, [string]$Toolchain = $env:V3_TOOLCHAIN,
       [switch]$QueueRuns, [switch]$QueueRanges, [switch]$LiveMarket,
-      [switch]$PostStudy, [switch]$ProducerWindow, [switch]$ScopeStudy)
+      [switch]$PostStudy, [switch]$ProducerWindow, [switch]$ScopeStudy, [switch]$OrderedBatch)
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
 if (-not $Toolchain -and (Test-Path -LiteralPath '.local\toolchain.txt')) {
@@ -60,6 +60,27 @@ if ($PostStudy) {
     if ($LASTEXITCODE) { throw 'Post-study gate failed' }
 }
 $liveFlags = @()
+Build-Target native/cuda/ordered_test.cpp -o .local/ordered_test.exe
+& .local\ordered_test.exe
+if ($LASTEXITCODE) { throw 'Ordered projection checks failed' }
+if ($OrderedBatch) {
+    if ($TaskTiming -or $QueueRanges -or $QueueRuns -or $LiveMarket -or $PostStudy -or $ScopeStudy -or $ProducerWindow) {
+        throw 'Build OrderedBatch separately'
+    }
+    if (-not $env:CUDA_PATH) { throw 'OrderedBatch requires CUDA Toolkit and MSVC' }
+    & .\scripts\build_market_ptx.cmd ordered
+    if ($LASTEXITCODE) { throw 'Ordered PTX build failed' }
+    $ptx = Get-Content .local/live_basis.ptx -Raw
+    if ($ptx -notmatch '\.entry score_orders\(' -or $ptx.Contains(')v3ptx"')) { throw 'Unexpected PTX' }
+    ('static constexpr char market_ptx[]=R"v3ptx('+$ptx+')v3ptx";') |
+        Set-Content .local/live_ptx.inc -Encoding ascii
+    Build-Target -I.local -isystem "$env:CUDA_PATH/include" -I "$mh\include" -c native/cuda/ordered_runtime.cpp -o .local/ordered_runtime.o
+    Build-Target -I.local -isystem "$env:CUDA_PATH/include" -DV3_DRIVER_TEST native/cuda/ordered_test.cpp -o .local/ordered_driver_test.exe
+    Build-Target -I.local -isystem "$env:CUDA_PATH/include" -I "$mh\include" native/cuda/ordered_cache_test.cpp .local/buffer.o .local/hook.o .local/trampoline.o .local/hde64.o -o .local/ordered_cache_test.exe
+    & .local\ordered_cache_test.exe
+    if ($LASTEXITCODE) { throw 'Ordered cache checks failed' }
+    $liveFlags = @('-DV3_ORDERED_BATCH', '.local/ordered_runtime.o')
+}
 if ($LiveMarket) {
     if ($TaskTiming -or $QueueRanges -or $QueueRuns) { throw "Build LiveMarket in isolation" }
     if (-not $env:CUDA_PATH) { throw "LiveMarket requires CUDA Toolkit and MSVC to build" }
