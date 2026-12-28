@@ -90,8 +90,10 @@ class PatchPairTest(unittest.TestCase):
             shutil.copytree(self.b, run)
             log = run / 'engine.csv'
             log.write_text(log.read_text().replace(',100,', f',{130+i},', 1))
-        def measure(modes, devices=(0, 0, 0, 0), extra=None, order='abba'):
+        def measure(modes, devices=(0, 0, 0, 0), extra=None, order='abba', pair='graph'):
             records = [{'backend': mode, 'device': gpu} for mode, gpu in zip(modes, devices)]
+            if pair in ('ordered', 'ordered-cpu'):
+                records = [{'ordered_batch': mode} for mode in modes]
             records[2].update(extra or {})
             # Keep all four actual fixture and state checks intact.
             saved = cp.enabled_run
@@ -101,7 +103,14 @@ class PatchPairTest(unittest.TestCase):
                 stats['backend'] = records[folders.index(folder)]
                 return inputs, stats, errors
             with patch.object(cp, 'enabled_run', with_backend):
-                return cp.series(folders, self.builds, order, 'graph')
+                return cp.series(folders, self.builds, order, pair)
+        for kind, control in [('ordered', 'eager'), ('ordered-cpu', 'cpu')]:
+            ordered = [control, 'gpu', 'gpu', control]
+            self.assertEqual(measure(ordered, pair=kind)['speedup'], 1)
+            with self.assertRaises(ValueError):
+                measure(ordered, pair=kind, order='baab')
+            with self.assertRaises(ValueError):
+                measure(ordered, pair=kind, extra={'backend': 'auto-gpu'})
         modes = ['pipe-gpu', 'graph-gpu', 'graph-gpu', 'pipe-gpu']
         self.assertEqual(measure(modes)['speedup'], 1)
         reverse = [modes[1], modes[0], modes[0], modes[1]]

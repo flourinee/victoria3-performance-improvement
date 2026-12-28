@@ -18,6 +18,7 @@ import time
 import psutil
 
 import live_stats
+from ordered_stats import ordered_evidence
 import vram
 from benchmark_errors import ErrorHistory
 from benchmark_install import resolve_exe, verify_install
@@ -684,6 +685,7 @@ def run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing):
             if len(rows) != 1 or not rows[0].startswith(f"[ordered] mode={ORDERED[meta['ordered_batch']]} "):
                 raise ValueError('Missing or conflicting ordered execution evidence')
             meta['ordered_counters'] = rows[0]
+            ordered_evidence(meta, allow_shadow=True)
         # Only seal a successful run once all post-run checks have passed.
         record_exit(folder, meta, history, exit_code)
     except BaseException as error:

@@ -34,7 +34,7 @@ class OrderedTests(unittest.TestCase):
     def test_evidence(self):
         line = ('[ordered] mode=3 error=0 scores=1 vectors=5 decoded=11 forecasts=1 predicted=2 '
                 'queued=5 batches=1 computed=5 price=22 market=11 prices_checked=0 markets_checked=0 '
-                'prices_used=2 markets_used=1 stale=0 bad_order=0 mismatch=0 h2d=1400')
+                'prices_used=2 markets_used=1 stale=0 bad_order=0 mismatch=0 late=30 h2d=1400')
         meta = dict(ordered_batch='gpu', ordered_counters=line, custom_save=True, vram_stats=True,
                     profile='tuned')
         self.assertEqual(compare.ordered_evidence(meta)['computed'], 5)
@@ -43,6 +43,13 @@ class OrderedTests(unittest.TestCase):
             parts = [f'{k}={v}' if s.startswith(k+'=') else s for s in line.split()]
             with self.subTest(k=k), self.assertRaises(ValueError):
                 compare.conditions(dict(meta, ordered_counters=' '.join(parts)))
+        shadow = line.replace('mode=3', 'mode=2').replace('checked=0', 'checked=1')
+        shadow = shadow.replace('prices_used=2 markets_used=1', 'prices_used=0 markets_used=0')
+        shadow = shadow.replace('late=30', 'late=31 nonzero=1')
+        check = dict(meta, ordered_batch='verify', ordered_counters=shadow)
+        self.assertEqual(benchmark.ordered_evidence(check, allow_shadow=True)['markets_checked'], 1)
+        with self.assertRaisesRegex(ValueError, 'Shadow'):
+            compare.conditions(check)
         for override in [dict(ordered_batch='cpu'), dict(ordered_batch='verify'),
                          dict(ordered_batch='eager-verify'), dict(ordered_counters=''),
                          dict(ordered_counters=line+' mode=3'), dict(vram_stats=False),

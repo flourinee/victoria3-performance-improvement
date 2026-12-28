@@ -24,6 +24,8 @@ BACKEND_PAIRS = {
     'auto': ('graph-gpu', 'auto-gpu'),
     'serial-graph': ('full-gpu', 'graph-gpu'),
     'serial-auto': ('full-gpu', 'auto-gpu'),
+    'ordered': ('eager', 'gpu'),
+    'ordered-cpu': ('cpu', 'gpu'),
 }
 
 
@@ -91,6 +93,9 @@ def enabled_run(folder, kind, builds):
         if not all(row['complete'] for row in stats['vram']):
             raise ValueError('Incomplete VRAM series')
         backend = stats['backend']
+        if backend.get('ordered_batch') in ('eager', 'gpu') and not any(
+                row['adapter'] == 0 and row['dedicated_peak'] for row in stats['vram']):
+            raise ValueError('Missing ordered CUDA adapter memory evidence')
         if backend.get('backend') and not backend['backend'].endswith('cpu') and not any(
                 row['adapter'] == backend['device'] and row['dedicated_peak'] for row in stats['vram']):
             raise ValueError('Missing CUDA adapter memory evidence')
@@ -141,9 +146,12 @@ def series(folders, builds, order="abba", backend_pair=None):
         live = stats['backend']
         if backend_pair:
             kind = BACKEND_PAIRS[backend_pair][int(kind == 'candidate')]
-            if live.get('backend') != kind:
+            ordered = backend_pair in ('ordered', 'ordered-cpu')
+            if live.get('ordered_batch' if ordered else 'backend') != kind:
                 raise ValueError('Unexpected backend order on the same candidate build')
-            if backend_pair not in ('basis', 'full'):
+            if ordered and set(live) != {'ordered_batch'}:
+                raise ValueError('Ordered comparison requires isolated runs')
+            if not ordered and backend_pair not in ('basis', 'full'):
                 if pair_device is None:
                     pair_device = live.get('device')
                 if (pair_device is None or live.get('device') != pair_device or

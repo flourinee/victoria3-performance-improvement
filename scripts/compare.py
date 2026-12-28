@@ -10,41 +10,12 @@ from benchmark import (DAYS, IW1920_MOD_NAME, VC1878_MOD_NAME, custom_plan, fixt
 from benchmark_errors import read_errors
 from benchmark_install import LEGACY_NOTICE, MODULES
 from benchmark_save import read_date
-from v3 import ALLOCATOR, EXE_HASH, ORDERED, TASK_MODE, digest, validate_ordered
+from ordered_stats import ordered_evidence
+from v3 import ALLOCATOR, EXE_HASH, TASK_MODE, digest
 
 
 def valid_hash(value):
     return isinstance(value, str) and re.fullmatch('[a-f0-9]{64}', value) is not None
-
-
-def ordered_evidence(meta):
-    mode = meta.get('ordered_batch')
-    line = meta.get('ordered_counters', '')
-    if mode not in ORDERED or not isinstance(line, str) or not line.startswith('[ordered] '):
-        raise ValueError('Missing ordered batch evidence')
-    if mode.endswith('verify'):
-        raise ValueError('Shadow runs are not performance evidence')
-    validate_ordered(mode, meta.get('custom_save') and meta.get('vram_stats') and
-                     meta.get('profile') == 'tuned', meta.get('cuda_capture'), meta.get('live_market'),
-                     meta.get('market_device', 0), meta.get('pop_jobs', 0), meta.get('scope_study'),
-                     meta.get('post_study'), meta.get('producer_window'))
-    counts = {}
-    for pair in line.split()[1:]:
-        key, _, value = pair.partition('=')
-        if key in counts or not value.isdecimal():
-            raise ValueError('Invalid ordered counter')
-        counts[key] = int(value)
-    if (counts.get('mode') != ORDERED[mode] or any(counts.get(k) != 0 for k in
-            ('error', 'mismatch', 'bad_order', 'stale', 'prices_checked', 'markets_checked')) or
-            any(not counts.get(k) for k in ('vectors', 'decoded', 'prices_used', 'markets_used')) or
-            counts['prices_used'] > counts.get('price', 0) or counts['markets_used'] > counts.get('market', 0)):
-        raise ValueError('Wrong ordered mode, unsafe data or no writeback')
-    for k in ('batches', 'computed', 'queued'):
-        if k not in counts or bool(counts[k]) != (mode != 'cpu'):
-            raise ValueError('Missing or unexpected CUDA work')
-    if mode != 'gpu' and any(counts.get(k) != 0 for k in ('scores', 'forecasts', 'predicted')):
-        raise ValueError('Unexpected ordered speculation')
-    return counts
 
 
 def conditions(meta):

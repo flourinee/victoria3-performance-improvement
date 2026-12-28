@@ -28,7 +28,7 @@ python -B scripts/compare.py ".local/<base_run>" ".local/<tuned_run>"
 
 ## 实机 CUDA 市场计算
 
-实验只对 Windows x64 1.15.3 单机自选存档的显式基准生效。正常 Play.exe 不加载 CUDA。只在市场需求原生快路径的已有签名、调用点和单机检查通过后尝试新路径。保留原有 27 项掩码，未新增游戏钩子。见[当前实机结果](RESULTS.md#实机-cuda-与显存对照)。
+`-LiveMarket` 实验只对 Windows x64 1.15.3 单机自选存档的显式基准生效。正常 Play.exe 不加载 CUDA。只在市场需求原生快路径的已有签名、调用点和单机检查通过后尝试新路径。保留原有 27 项掩码，未新增游戏钩子。见[当前实机结果](RESULTS.md#实机-cuda-与显存对照)。
 
 ### 编译和离线检查
 
@@ -70,6 +70,30 @@ python -B scripts/benchmark.py tuned --game-dir "<隔离游戏目录>" --user-di
 - verify 与 full-verify 保持主线 CPU 输出，逐批核对所有 GPU 中间量并逐次比对命中时的六个输出字段。gpu 与 full-gpu 每批抽查第一项中间量，只有就绪且输入完全匹配的结果才供游戏使用。cpu 与 full-cpu 用相同键在未命中时同步准备，作为缓存对照，不使用 CUDA 计算。
 
 在 full-gpu 中，第二版只传输有效行。未就绪时可直接在当前数值副本上完成计算，计入 cold。旁路模式下 cold 也核对全部六个输出。h2d 和 d2h 为累积上行与下行字节，旧版没有这两列时按任务数与固定结构大小估算。设备批次耗时可与游戏线程重叠，不能从整窗耗时中直接相减。
+
+### 投资估价和市场差额的有序批处理
+
+`-OrderedBatch` 单独构建，在投资评分内成批收集商品，按原顺序交付计算结果。[调用链和回退条件](ENGINE_RE_NOTES.md#市场计算的同步边界与可复用输入)列出了作用范围。该构建使用 CUDA 设备 0。实验开关只对有原生跟踪的单机自选存档生效，不能与 `--live-market`、人口任务或其他诊断组合使用。
+
+~~~powershell
+./build.ps1 -OrderedBatch -Toolchain "<UCRT64 bin>"
+python -B -m unittest tests.bootstrap
+./.local/ordered_driver_test.exe
+# 游戏已退出，部署到隔离副本后运行
+python -B scripts/benchmark.py tuned --game-dir "<隔离游戏目录>" --save "<存档副本.v3>" --user-dir "<只读设置来源>" --ordered-batch verify
+~~~
+
+| 参数值 | 提交时机 | 结果去向 |
+|---|---|---|
+| `verify`、`gpu` | 先根据州列表预取，评分入口再次预测，订单确定时补交 | 前者逐项核对，后者写回已就绪且输入相符的值 |
+| `eager-verify`、`eager` | 仅在订单确定后提交 | 分别核对和写回，用于测量预测的贡献 |
+| `cpu` | 订单确定后在调用线程计算相同数值副本 | 按相同消费顺序写回 |
+
+同包对照使用 `scripts/compare_patches.py abba` 或 `baab`，清单中的候选包为 `-OrderedBatch` 产物。选 `--backend-pair ordered` 比较 `eager` 和 `gpu`，选 `--backend-pair ordered-cpu` 比较 `cpu` 和 `gpu`。四轮都要匹配同一份候选文件清单，按实际启动顺序传入。
+
+先核对 `run.json` 的 `ordered_counters` 和原版模拟摘要、错误多重集。旁路须有两类有效核对、非零差额，两类写回均为零。确认 `error/mismatch/stale/bad_order` 全为零后再跑相应写回模式。比较工具排除旁路、缺少实际写回或计数与模式不符的记录。对照组同样开启 `--vram-stats`。
+
+计数覆盖整个进程，耗时只取预热后 120 天。`prefetch_sent` 仅计州列表入口新入队的商品，`prefetch_used` 是来源于这些槽的消费次数，一件商品可多次消费。`early` 也包括评分入口预测时命中已有结果的次数。两者可能重叠，均不能直接推算省时。`late` 包含未就绪和槽冲突。用 `1 - late / (price + market)` 衡量及时覆盖率。`h2d` 为实际上传字节，按 `queued × 1960` 估算同批输入固定长度的上传量。`device_us` 逐批累加，含打包、排队、传输和回收，各流可重叠。
 
 ### AI 同步后处理、修正值与写入端观察
 
