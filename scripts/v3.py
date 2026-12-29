@@ -3,6 +3,7 @@
 import hashlib
 import os
 from pathlib import Path
+import re
 import subprocess
 
 import psutil
@@ -40,6 +41,32 @@ def check_game(exe):
         raise RuntimeError('已有 V3 进程，未启动或修改任何游戏。')
 
 
+def benchmark_args(folder, until, vulkan=False):
+    args = ['-userdir=' + folder.as_posix(), '-debug_mode', '-handsoff', '-run_until=' + until,
+            '-loadsave=input', '-no_notifications', '-no_crash_reporter', '-only_log_asserts',
+            '-noaudio', '-nofilewatcher']
+    if vulkan:
+        args.append('-vulkan')
+    return args
+
+
+def _check_region_launch(exe, args, trace):
+    trace = Path(trace)
+    folder = trace.parent
+    if (not trace.is_absolute() or trace.name != 'engine.csv' or os.path.lexists(trace)
+            or folder.parent != LOCAL
+            or not re.fullmatch(r'tuned_[0-9]{8}_[0-9]{6}_[0-9]{6}', folder.name)
+            or folder.resolve(strict=True) != folder or exe.resolve(strict=True) != exe):
+        raise ValueError('Expected a fresh isolated region benchmark directory')
+    # Match the complete command so no second userdir or mod override can
+    # change which playset is loaded after we issue the stock marker.
+    until = next((s.removeprefix('-run_until=') for s in args if s.startswith('-run_until=')), '')
+    if (not re.fullmatch(r'[0-9]{1,4}\.(?:1|7)\.2', until)
+            or args != benchmark_args(folder, until, '-vulkan' in args)):
+        raise ValueError('Unexpected region benchmark command')
+    action_batch.check_region_inputs(exe, folder)
+
+
 def launch(exe, *, tuned=True, test_args=(), trace=None, visible=False, ai_schedule=None):
     if ai_schedule is not None and (not tuned or not test_args or not trace
                                     or ai_schedule not in action_batch.MODES):
@@ -70,9 +97,10 @@ def launch(exe, *, tuned=True, test_args=(), trace=None, visible=False, ai_sched
         if tuned and trace:
             env['V3PERF_TEST_TRACE'] = str(trace)
             if ai_schedule:
-                env['V3PERF_ACTION_BATCH'] = str(action_batch.MODES[ai_schedule])
                 if action_batch.MODES[ai_schedule] & action_batch.REGION:
+                    _check_region_launch(exe, cmd[1:], trace)
                     env['V3PERF_REGION_STOCK'] = '1'
+                env['V3PERF_ACTION_BATCH'] = str(action_batch.MODES[ai_schedule])
         if not visible:
             info.dwFlags = subprocess.STARTF_USESHOWWINDOW
             info.wShowWindow = 0

@@ -27,6 +27,10 @@ Run `python -B -m unittest tests.test_benchmark_save tests.test_benchmark_instal
 
 ## Experimental single-player AI filter
 
+These commands apply only to the separate experiment based on `5e9bb15`. Mainline builds run the offline regression tests only.
+
+For regional trials, the launcher checks the final command against the isolated benchmark directory and trace, rereads the live playset, compares it with the archived input, rejects enabled mods and UGC, and verifies the stock scripts before starting the process. Extra arguments or missing evidence prevent launch. It checks the playset and scripts again after exit.
+
 Build with `./build.ps1 -AiSchedule` and follow the existing deployment checks for an isolated Windows 1.15.3 copy. This CPU-only option is separate from `-TaskTiming`. The default build omits the hooks.
 
 With a stock, unmodified game and a no-Mod custom save, run the tuned command above with `--ai-schedule region-check-cpu` first. It compares the predictions with the original results and is ineligible for speed comparisons. Check the matching process's exit summary and the counters in `run.json` before trying `--ai-schedule region-cpu`. For the action schedule alone use `verify` and then `cpu`. Omit the option to disable both paths.

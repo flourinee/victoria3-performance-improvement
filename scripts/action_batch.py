@@ -1,5 +1,6 @@
 """Check explicit single-player AI scheduling experiments."""
 import hashlib
+import json
 import re
 
 MODES = {'cpu': 1, 'verify': 5, 'region-cpu': 9,
@@ -21,17 +22,37 @@ REGION_FIELDS = set('rounds work us changed fallback claims ranks checked applie
 
 
 def check_scripts(exe, content):
-    if content.get('enabledMods') != []:
+    if (not isinstance(content, dict) or content.get('enabledMods') != []
+            or content.get('enabledUGC', []) != []):
         raise ValueError('Region trials require the stock single-player fixture')
     common = exe.parent.parent / 'game' / 'common'
     for name, expected in STOCK.items():
         path = common / name
         if name.startswith(('ai_regional_objectives/', 'ai_strategic_region_stance_types/')):
-            if sorted(path.parent.glob('*.txt')) != [path]:
+            if sorted(path.parent.rglob('*.txt')) != [path]:
                 raise ValueError('Unexpected objective or stance files')
         with path.open('rb') as handle:
             if hashlib.file_digest(handle, 'sha256').hexdigest() != expected:
                 raise ValueError('Region script mismatch: ' + name)
+
+
+def check_region_inputs(exe, folder):
+    """Validate the playset the game reads, not just the caller's earlier copy."""
+    live = folder / 'content_load.json'
+    copy = folder / 'input_content.json'
+    for path in (live, copy, folder / 'save games/input.v3', folder / 'pdx_settings.json'):
+        if not path.is_file() or path.resolve(strict=True) != path:
+            raise ValueError('Missing or redirected region benchmark input')
+    data = live.read_bytes()
+    if data != copy.read_bytes():
+        raise ValueError('The isolated playset changed before or during the run')
+    content = json.loads(data.decode('utf-8'))
+    # prepare_custom writes sorted JSON. Reject duplicate keys and alternate
+    # spellings rather than relying on the game parsing them like Python.
+    if (not isinstance(content, dict) or set(content) - {'enabledMods', 'enabledUGC', 'disabledDLC'}
+            or data != json.dumps(content, sort_keys=True).encode('utf-8')):
+        raise ValueError('Unexpected isolated playset format')
+    check_scripts(exe, content)
 
 
 FIELDS = set('mode batches actions us cold capacity refused calls navy checked navy_checked '

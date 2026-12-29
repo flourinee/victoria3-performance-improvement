@@ -1,4 +1,5 @@
 import hashlib
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -117,8 +118,109 @@ class ActionExperiment(unittest.TestCase):
             self.assertNotIn('V3PERF_ACTION_BATCH', spawn.call_args.kwargs['env'])
             self.assertNotIn('V3PERF_REGION_STOCK', spawn.call_args.kwargs['env'])
             for mode, value in action_batch.MODES.items():
+                if value & action_batch.REGION:
+                    spawn.reset_mock()
+                    with self.assertRaises(ValueError):
+                        v3.launch(v3.EXE, test_args=['-debug_mode'], trace='example', ai_schedule=mode)
+                    spawn.assert_not_called()
+                    continue
                 v3.launch(v3.EXE, test_args=['-debug_mode'], trace='example', ai_schedule=mode)
                 self.assertEqual(spawn.call_args.kwargs['env']['V3PERF_ACTION_BATCH'], str(value))
-                self.assertEqual('V3PERF_REGION_STOCK' in spawn.call_args.kwargs['env'],
-                                 bool(value & action_batch.REGION))
+                self.assertNotIn('V3PERF_REGION_STOCK', spawn.call_args.kwargs['env'])
             self.assertEqual(os.environ['V3PERF_ACTION_BATCH'], '3')
+
+
+class RegionLaunch(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.exe = root / 'binaries' / 'victoria3.exe'
+        self.exe.parent.mkdir()
+        self.exe.touch()
+        filename = 'ai_regional_objectives/example.txt'
+        self.script = root / 'game' / 'common' / filename
+        self.script.parent.mkdir(parents=True)
+        self.script.write_bytes(b'original')
+        self.enterContext(patch.object(action_batch, 'STOCK', {filename: v3.digest(self.script)}))
+        self.enterContext(patch('v3.check_game'))
+        self.spawn = self.enterContext(patch('v3.psutil.Popen'))
+        self.enterContext(patch.dict(os.environ, V3PERF_REGION_STOCK='1', V3PERF_ACTION_BATCH='9'))
+        self.enterContext(patch.object(v3, 'LOCAL', root / 'work area'))
+        source = root / 'source'
+        source.mkdir()
+        save = source / 'sample.v3'
+        header = b'game_date=1836.7.1\n'
+        save.write_bytes(b'SAV0100abcdef12%08x\n' % len(header) + header)
+        (source / 'content_load.json').write_text('{"enabledMods":[],"enabledUGC":[],"disabledDLC":[]}')
+        (source / 'pdx_settings.json').write_text('{}')
+        self.folder = v3.LOCAL / 'tuned_20261228_120000_123456'
+        self.meta, self.content = benchmark.prepare_custom(save, source, self.folder)
+        self.args = v3.benchmark_args(self.folder, self.meta['until'])
+        self.trace = self.folder / 'engine.csv'
+
+    def refuse(self, args, trace):
+        for mode in ('region-check-cpu', 'region-cpu'):
+            self.spawn.reset_mock()
+            with self.subTest(mode=mode), self.assertRaises((OSError, ValueError)):
+                v3.launch(self.exe, test_args=args, trace=trace, ai_schedule=mode)
+            self.spawn.assert_not_called()
+
+    def test_verified_isolated_playset(self):
+        for mode in ('region-check-cpu', 'region-cpu'):
+            for vulkan in (False, True):
+                args = v3.benchmark_args(self.folder, self.meta['until'], vulkan)
+                v3.launch(self.exe, test_args=args, trace=self.trace, ai_schedule=mode)
+                cmd, kw = self.spawn.call_args
+                self.assertEqual(cmd[0], [str(self.exe), *args])
+                self.assertEqual(kw['env']['V3PERF_REGION_STOCK'], '1')
+                self.assertEqual(kw['env']['V3PERF_ACTION_BATCH'], str(action_batch.MODES[mode]))
+
+    def test_missing_redirected_or_overridden_userdir(self):
+        self.refuse(self.args[1:], self.trace)
+        self.refuse(['-userdir=elsewhere', *self.args[1:]], self.trace)
+        self.refuse([*self.args, '-userdir=elsewhere'], self.trace)
+        self.refuse([*self.args, '-mod=example'], self.trace)
+        self.refuse(self.args, self.folder / 'other.csv')
+        self.refuse(self.args, v3.LOCAL / 'other' / 'engine.csv')
+        with patch.object(v3, 'LOCAL', v3.LOCAL / 'different'):
+            self.refuse(self.args, self.trace)
+        self.trace.touch()
+        self.refuse(self.args, self.trace)
+
+    def test_replay_cannot_trust_a_stale_preflight(self):
+        source = v3.LOCAL.parent / 'source'
+        real_snapshot = benchmark.session_log_snapshot
+
+        def swap_playset(paths):
+            other = next(d for d in v3.LOCAL.glob('tuned_*') if d != self.folder)
+            (other / 'content_load.json').write_text('{"enabledMods": ["override"]}')
+            return real_snapshot(paths)
+
+        with (patch.object(benchmark, 'LOCAL', v3.LOCAL), patch('benchmark.check_game'),
+              patch('benchmark.verify_install', return_value={}),
+              patch('benchmark.session_log_snapshot', side_effect=swap_playset),
+              self.assertRaisesRegex(ValueError, 'isolated playset changed')):
+            benchmark.replay('tuned', game_dir=self.exe, save=source / 'sample.v3',
+                             user_dir=source, ai_schedule='region-cpu')
+        self.spawn.assert_not_called()
+
+    def test_playset_rechecked_after_preflight(self):
+        action_batch.check_scripts(self.exe, self.content)
+        live = self.folder / 'content_load.json'
+        archive = self.folder / 'input_content.json'
+        live.write_text('{"enabledMods": []}')
+        self.refuse(self.args, self.trace)
+        for data in (b'{', b'{}', b'{"enabledMods": ["x"], "enabledMods": []}',
+                     json.dumps({'enabledMods': [{'path': 'mod'}]}).encode(),
+                     json.dumps({'enabledMods': [], 'enabledUGC': ['mod']}).encode()):
+            live.write_bytes(data)
+            archive.write_bytes(data)
+            self.refuse(self.args, self.trace)
+        live.unlink()
+        self.refuse(self.args, self.trace)
+
+    def test_changed_or_missing_script_at_launch(self):
+        action_batch.check_scripts(self.exe, self.content)
+        self.script.write_bytes(b'changed')
+        self.refuse(self.args, self.trace)
+        self.script.unlink()
+        self.refuse(self.args, self.trace)

@@ -21,7 +21,7 @@ from benchmark_errors import ErrorHistory
 from benchmark_install import resolve_exe, verify_install
 from benchmark_save import custom_window, read_date
 import action_batch
-from v3 import ALLOCATOR, EXE_HASH, LOCAL, TASK_MODE, check_game, digest, launch
+from v3 import ALLOCATOR, EXE_HASH, LOCAL, TASK_MODE, benchmark_args, check_game, digest, launch
 
 INPUT_HASH = 'd2f452420f2614053acde7f2a2fd8181d83923050d000a1b78e6f1ec807aee39'
 START = dt.datetime(1894, 2, 1)
@@ -513,12 +513,8 @@ def session_evidence(snapshot, pid):
 
 def run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing):
     until = meta['until']
-    args = ['-userdir=' + folder.as_posix(), '-debug_mode', '-handsoff', '-run_until=' + until,
-            '-loadsave=input', '-no_notifications', '-no_crash_reporter', '-only_log_asserts',
-            '-noaudio', '-nofilewatcher']
+    args = benchmark_args(folder, until, vulkan)
     cache = fixture / ('shadercache-vulkan' if vulkan else 'shadercache')
-    if vulkan:
-        args.append('-vulkan')
     if cache.resolve() != cache.absolute():
         raise ValueError('着色器缓存不能指向其他目录')
     if vulkan or meta.get('custom_save'):
@@ -575,7 +571,7 @@ def run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing):
             raise RuntimeError('游戏没有生成原生调度记录')
         if 'ai_schedule' in meta:
             if action_batch.MODES[meta['ai_schedule']] & action_batch.REGION:
-                action_batch.check_scripts(exe, content)
+                action_batch.check_region_inputs(exe, folder)
             meta['action_counters'] = action_batch.evidence(
                 runtime_records(snapshot, game.pid), meta['ai_schedule'])
         # Only seal a successful run once all post-run checks have passed.
