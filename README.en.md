@@ -16,21 +16,50 @@
 
 ## Experimental GPU branch
 
-`experiment/combined-gpu` adds optional CPU and CUDA paths for single-player Victoria 3 version 1.15.3 on Windows x64. A single WDDM adapter can render and compute. **These experiments are off by default. A consistent advantage over the CPU remains unverified.** Use isolated test copies.
+### Design
 
-### What changed
+**The CPU runs game logic and manages state. The GPU handles large batches of independent arithmetic.** We collect frequently used values into contiguous columns, keep reusable columns in device memory and update the affected ranges when data changes. The CPU publishes results in the original order.
 
-- **Population demand.** Each group shares a goods dependency index across wealth levels. The game still reads current values and applies the original rounding and adjustment order.
-- **Population statistics.** Worker shards read each population list header once and reuse page and type lookups. The collector identifies changed rows as it reads them.
-- **Resident GPU state.** Per-state allocations grow on demand. The driver sends changed ranges or a dense column according to the encoded size. Verified narrow transfers preserve 64-bit arithmetic.
-- **Ordered results.** Qualifications update independently. Population and balance totals resume at the earliest affected row. The CPU and GPU follow the same carry and publication rules.
-- **Other experiments.** Market and country reductions can consume published state columns. The branch also includes separate investment, AI scheduling and modifier experiments. Their effects are excluded from this comparison.
+We used headless IDA-MCP to map [272 registered tasks](docs/TICK_TASK_INDEX.csv) in Victoria 3 version 1.15.3 on Windows x64. The regular schedule includes 39 tasks per tick, 83 daily, 123 weekly, 20 monthly, two quarterly and five yearly. For each candidate calculation, we identify when its inputs are ready, which writes can change them and when the game first reads the result. These points define which requests can run together.
+
+### Two experimental pipelines
+
+- **Population demand → states → markets (21 → 22).** The CPU reads the active definitions and coefficients. The GPU computes products per population and need, then sums them by state. Markets reuse the published state vectors in device memory according to current membership.
+- **Population data → states → countries (121 → 122).** The CPU checks identity, categories and eligibility. The GPU rounds qualification values and computes running totals. Country statistics consume running scalar totals in the original state order. The CPU updates vectors, delivers notifications and finalizes country statistics. Each pipeline checks its own population version to account for intervening changes such as migration or employment.
+
+### From collection to publication
+
+1. **Share goods lookups across wealth levels.** Within a demand group, we reuse the resolved list of substitutes and skip empty sets with a bit mask. Each level still reads current values and preserves duplicates, rounding and adjustment order.
+2. **Collect population data in parallel.** Each worker reads its list header once, reuses page addresses and type definitions across adjacent rows, filters qualification components and marks changes as it fills the columns.
+3. **Grow device storage on demand.** Each state's statistics pages follow its population and qualification counts. Growing one allocation preserves the other states' columns. The change-tracking experiments also coalesce repeated updates at population writes and state demand rebuilds.
+4. **Choose the smaller transfer.** We merge adjacent changes and compare the encoded ranges, including descriptors, with the full column. Values that fit can travel in 32 bits. Calculations retain 64-bit precision.
+5. **Batch ready work.** Several states can share a launch. Mixed batches use masks to select operations. A late-game statistics prototype processed up to **189,583 rows in one launch**. Single-card experiments support mapped pinned memory and batched copies. Market prototypes use CUDA streams, triple buffering and CUDA Graphs to overlap transfers with computation.
+6. **Recompute only dependent results.** Qualification changes are independent. Population and balance totals each resume at the first affected row. For contributions of 100, 200 and 300, the game reads 100, 300 and 600. Changing the second contribution to 250 preserves the first total and updates the next two to 350 and 650.
+7. **Publish at the original read points.** We preserve the game's 64-bit fixed-point scale of 100,000, operation order, truncation, rounding and overflow behavior. The CPU checks the session, identity and version before consuming results. On a timeout, stale data or allocation failure it finishes outstanding work and discards late results.
+
+### Other experiments
+
+- **AI.** CPU scheduling tables and regional filters reduce candidate collection. Batch prototypes score independent candidates and reduce scores. The game retains scripting, tie-breaking, random draws and decisions.
+- **Autonomous investment.** Once an order exists, independent goods can share a valuation and demand-weighting batch. The game retains candidate generation, temporary writes, debits, order placement and reevaluation.
+- **Modifiers.** The CPU skips empty sources during merges and preserves lazy evaluation, locked updates and propagation.
+- **Growth and consumption.** We isolated fixed-point growth arithmetic and consumption multipliers, with CPU controls and result reuse. The game handles remainders, notifications and running totals.
+- **Population movements, migration and employment.** We extracted independent ratio calculations for movements and migration and mapped the order of employment updates. Matching, conflict resolution and state changes remain in the game.
+
+### Runtime and verification
+
+`experiment/combined-gpu` supports DX11 rendering and CUDA computation on one NVIDIA adapter under WDDM. Experiments are disabled by default and intended for isolated single-player tests.
+
+We compare native results, a CPU implementation of the same algorithm and CUDA. Shadow runs check individual values and running totals. Separate processes exercise actual writes. Interleaved 120-day runs hold the save, build and rendering settings constant after warm-up. We compare simulation digests, save checkpoints and error logs and measure collection, transfers, device execution, delivery and CPU fallback separately.
 
 ### GPU versus CPU
 
-On one modded 1936 save, 12 independent runs each advanced 120 days after warm-up on a Tesla T10 shared by DX11 and CUDA. Only the statistics path changed. The median of four adjacent CPU/GPU speed ratios was **+0.17% versus the same CPU algorithm** and **+1.65% versus the default CPU path in the same build**. The GPU won two of four pairs in each comparison.
+On one modded 1936 save, 12 independent runs each advanced 120 days after warm-up on a Tesla T10 shared by DX11 and CUDA. Only the population statistics path (task 121) changed. The linked pipelines and other experiments were measured separately. The median of four adjacent CPU/GPU speed ratios was **+0.17% versus the same CPU algorithm** and **+1.65% versus the default CPU path in the same build**. The GPU won two of four pairs in each comparison.
 
-The GPU avoided uploading 22.86% of the input words. About 99% of rows still needed ordered prefix updates. All 12 runs differed from the unpatched checkpoint and error counts. These times are diagnostic only. Historical release results below describe the upstream package.
+Across four GPU runs, 94.54% of population rows reused the preceding type definition. Uploads skipped 22.86% of input words. Transfers in both directions averaged 8.67 MiB per batch. The GPU delivered 99.10% of row prefixes at the native read points. Elapsed times include 26 shard timeouts and the associated fallbacks.
+
+In a separate CPU demand experiment, sharing goods dependencies across wealth levels reduced list entries that needed traversal from 39,661,187 to 2,427,474 (93.88%) across 16,006,625 sums.
+
+For the statistics comparison, about 99% of rows still needed ordered prefix updates. All 12 runs differed from the unpatched checkpoint and error counts. These times are diagnostic only. Historical release results below describe the upstream package.
 
 [Run details](docs/RESULTS.md#变化行与同算法-cpu-对照) · [Reproduction](docs/BENCHMARKING.md#cpu-与-gpu-的同算法对照和短报告) · [Market experiments](docs/RESULTS.md#实机-cuda-与显存对照) (Chinese)
 
