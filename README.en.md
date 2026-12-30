@@ -16,13 +16,25 @@
 
 ## Experimental GPU branch
 
-`experiment/combined-gpu` adds opt-in, single-player experiments for Windows x64 version 1.15.3. CUDA and rendering share one WDDM adapter. The branch reuses goods dependencies across wealth levels, gathers population data by state and updates resident GPU columns by changed row ranges.
+`experiment/combined-gpu` adds optional CPU and CUDA paths for single-player Victoria 3 version 1.15.3 on Windows x64. A single WDDM adapter can render and compute. **These experiments are off by default. A consistent advantage over the CPU remains unverified.** Use isolated test copies.
 
-In one 120-day modded scenario on a Tesla T10, the median paired speed change was **+0.17% versus the same CPU algorithm** and **+1.65% versus the default CPU path in the same build**. The GPU won two of four pairs in each comparison. All 12 runs differed from the unpatched checkpoint and error counts. These are diagnostic timings. A stable speedup remains unverified. Use isolated test copies only.
+### What changed
 
-[Per-run results and limitations (Chinese)](docs/RESULTS.md#变化行与同算法-cpu-对照) · [Reproduction (Chinese)](docs/BENCHMARKING.md#cpu-与-gpu-的同算法对照和短报告)
+- **Population demand.** Each group shares a goods dependency index across wealth levels. The game still reads current values and applies the original rounding and adjustment order.
+- **Population statistics.** Worker shards read each population list header once and reuse page and type lookups. The collector identifies changed rows as it reads them.
+- **Resident GPU state.** Per-state allocations grow on demand. The driver sends changed ranges or a dense column according to the encoded size. Verified narrow transfers preserve 64-bit arithmetic.
+- **Ordered results.** Qualifications update independently. Population and balance totals resume at the earliest affected row. The CPU and GPU follow the same carry and publication rules.
+- **Other experiments.** Market and country reductions can consume published state columns. The branch also includes separate investment, AI scheduling and modifier experiments. Their effects are excluded from this comparison.
 
-> **Experimental branch**　Includes optional in-game CUDA market computation, CPU controls, per-process VRAM sampling and construction indexes. GPU results require an experimental build and an explicitly selected benchmark mode. Default gameplay remains unchanged. Historical results below belong to upstream. See [live tests](docs/BENCHMARKING.md#实机-cuda-市场计算) and [results](docs/RESULTS.md#实机-cuda-与显存对照) in Chinese.
+### GPU versus CPU
+
+On one modded 1936 save, 12 independent runs each advanced 120 days after warm-up on a Tesla T10 shared by DX11 and CUDA. Only the statistics path changed. The median of four adjacent CPU/GPU speed ratios was **+0.17% versus the same CPU algorithm** and **+1.65% versus the default CPU path in the same build**. The GPU won two of four pairs in each comparison.
+
+The GPU avoided uploading 22.86% of the input words. About 99% of rows still needed ordered prefix updates. All 12 runs differed from the unpatched checkpoint and error counts. These times are diagnostic only. Historical release results below describe the upstream package.
+
+[Run details](docs/RESULTS.md#变化行与同算法-cpu-对照) · [Reproduction](docs/BENCHMARKING.md#cpu-与-gpu-的同算法对照和短报告) · [Market experiments](docs/RESULTS.md#实机-cuda-与显存对照) (Chinese)
+
+---
 
 V3 Performance uses MinHook to optimize thread scheduling, rendering at Speed 5 and simulation work at runtime. It targets late-game slowdowns, especially weekly construction updates in large modded campaigns.
 
