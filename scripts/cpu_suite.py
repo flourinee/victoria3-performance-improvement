@@ -19,8 +19,8 @@ def replace(path, before, after):
     path.write_text(s.replace(before, after), encoding='utf-8')
 
 
-def source(target):
-    data = subprocess.check_output(['git', 'archive', '--format=tar', UPSTREAM,
+def source(target, revision=UPSTREAM):
+    data = subprocess.check_output(['git', 'archive', '--format=tar', revision,
                                     'native', 'third_party', 'tests', 'scripts',
                                     'build.ps1', 'deploy.ps1', 'LICENSE'], cwd=ROOT)
     target.mkdir(parents=True)

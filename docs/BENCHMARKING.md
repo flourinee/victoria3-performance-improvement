@@ -845,6 +845,45 @@ python -B scripts/value_study.py <同一构建的诊断目录...> --output .loca
 
 复算时检查 `head=tail`、`published=rows=head−cancelled`、`dropped=0`、三组数值差异均为零，以及设备 LUID 与进程 3D 引擎一致。拒收、源数据改变和取消必须另列。工作表生成后到缩放的间隔是主机观测值，真实因子仍要等缩放调用才能取得。见[两档生产点实测](RESULTS.md#生产点连续列与贸易潜力)。
 
+### 贸易 CPU 三项实写
+
+[准备脚本](../scripts/trade_cpu_suite.py)从上游 `574776dca2eafa6c03f3791417d4f6a7483461b5` 提取两个隔离源码目录。先确认本地 Git 对象库已有该提交。两边都保留原有的州贸易 P1 路径，候选包复用它的两个挂钩。新增路径只在显式启动的单机跟踪进程启用。原生核对和实写分进程运行，不启用 CUDA。
+
+本机 UCRT64 GCC 15.2 会修饰两个内存模块中供汇编引用的四个符号。下例给两侧添加同样的链接别名。若工具链能直接链接上游代码，两边一起去掉 `--gcc15-aliases`。准备脚本要求目标目录不存在。
+
+```powershell
+python -B scripts/trade_cpu_suite.py author --gcc15-aliases
+python -B scripts/trade_cpu_suite.py candidate --gcc15-aliases
+& ./.local/trade-v053/author/build.ps1 -Toolchain $toolchain
+& ./.local/trade-v053/candidate/build.ps1 -Toolchain $toolchain
+```
+
+用各自构建的入口测试和部署脚本校验隔离游戏目录。正式比较前逐个核对两个包的文件，仅允许 `V3TaskQueue.dll` 不同。每档先在无补丁目录运行一轮 `base`，再安装候选运行 `15`。下例中的 `$save` 和 `$gameDir` 分别指本地输入和隔离游戏目录。
+
+```powershell
+python -B scripts/trade_cpu_replay.py base --phase ref --save $save --game-dir $gameDir
+# 在无游戏进程时安装候选
+python -B scripts/trade_cpu_replay.py 15 --phase check --save $save --game-dir $gameDir
+python -B scripts/trade_cpu_replay.py 0 --phase screen1 --save $save --game-dir $gameDir
+```
+
+| 档位 | 用途 |
+|---|---|
+| `0` | 同候选包关闭三项新路径 |
+| `1` | 空的八张商品表用工作项内的私有视图承载两项变化，保留原价格函数、调整函数和定点写回 |
+| `2` | 在同一个贸易潜力工作项内复用修正表槽位置，重读当前值并保留原生最低成本限制 |
+| `4` | 在单次进出口归一化调用内复用经完整键、表地址和槽位核对的商品表位置 |
+| `15` | 三项同时核对，保留原生输出。检查实际价格输入、成本返回值和州际表地址 |
+| `up` | 安装固定版本作者包后的独立对照 |
+
+单项第一组按 `0 1 2 4 4 2 1 0`，第二组按 `4 2 1 0 0 1 2 4`，也可以整组交换。每次独立启动，将示例中的档位和阶段相应替换。按各档位统计实际使用次数，核对 `engine.csv.trade` 的 PID、掩码、核对差异和回退次数。没有执行的路径不能计作提速。组合档位为相应位之和。最终用 `--phase final` 单独交错运行 `up` 和选定组合，切换安装前关闭游戏并校验卸载。使用以下命令汇总完整组。
+
+```powershell
+python -B scripts/trade_cpu_report.py .local/trade-v053/runs/index.jsonl --output .local/trade-report
+```
+
+同一存档每次比较使用同版本、Mod 顺序、实际挂载 DLC、线程、设置和计时窗口。试验启动器沿用分支中的 SAV0105 日期读取器。按 481 个连续时点的未舍入首尾差配对。速度倍率大于 1 只用于选择后续实验，不能替代检查点与错误多重集验收。[差异定位](../scripts/trade_cpu_diagnostics.py)只使用两次无补丁回放已经出现差异的海战提示位置，保留原始摘要及严格判定。
+
 ## 单项优化实验
 
 普通命令运行默认组合。`scripts/benchmark.py` 启动时清除外部 `V3PERF_*`，`Play.exe` 也会清除实验设置。只在终端设置 `V3PERF_TASK_TEST` 无法完成单项实验。
