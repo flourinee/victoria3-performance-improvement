@@ -7,6 +7,7 @@ where cl >nul 2>nul || call :load_vs
 where cl >nul 2>nul || (echo Run from an x64 MSVC developer prompt & exit /b 1)
 set "flags="
 if "%~1"=="ordered" set "flags=-DV3_ORDERED_BATCH"
+if "%~1"=="values" set "flags=-DV3_VALUE_STUDY"
 nvcc %flags% -std=c++20 -arch=compute_75 -O3 --ptx -Xcompiler "/utf-8" native\cuda\live_basis.cu -o .local\live_basis.ptx
 set "rc=%errorlevel%"
 popd

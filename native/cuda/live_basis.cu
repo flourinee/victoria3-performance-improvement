@@ -1,4 +1,28 @@
 #include "live_basis.hpp"
+#ifdef V3_VALUE_STUDY
+#include "value_pages.hpp"
+#include "producer_columns.hpp"
+extern "C" __global__ void producer_eval(const long long* x, const long long* y,
+                                         long long* out, unsigned n, unsigned lane) {
+    const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i<n)out[i]=v3::producer_columns::evaluate(lane,x[i],y[i]);
+}
+// Ordered on one stream. Only the controller updates the shared directory.
+extern "C" __global__ void value_patch(const v3::value_study::Patch* changes,
+                                      v3::value_study::Book* book, unsigned n) {
+    const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if (i<n) book->bases[changes[i].index]=changes[i].base;
+}
+extern "C" __global__ void value_query(const v3::value_study::Job* jobs,
+                                      const v3::value_study::Book* book, long long* out, unsigned n) {
+    const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if (i>=n) return;
+    const auto& j=jobs[i];
+    const auto& b=book->bases[j.index];
+    const auto& g=book->definitions[j.good];
+    out[i]=g.id==b.good ? v3::value_study::evaluate(g,b,j.delta) : 0;
+}
+#endif
 using namespace v3::cuda_market::live;
 
 extern "C" __global__ void prepare_market(const Key* input, Basis* output, unsigned n) {

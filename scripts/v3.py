@@ -60,10 +60,22 @@ def validate_ordered(mode, traced, cuda_capture, live_market, device, jobs, *stu
         raise ValueError('Ordered batch requires a separate tuned single-player test on device 0')
 
 
+VALUE_STUDIES = {'timing':1, 'shadow':2, 'shared':3, 'producers':4, 'columns':5, 'routes':6}
+
+
 def launch(exe, *, tuned=True, test_args=(), trace=None, visible=False, cuda_capture=False,
            live_market=None, market_device=0, pop_jobs=0, post_study=None, producer_window=None, scope_study=None,
            ordered_batch=None, ordered_depth=0, ordered_streams=3, ordered_pipeline='plain',
-           upstream=None, upstream_mask=63, ai_schedule=None, upstream_copy=False, render_luid=None):
+           upstream=None, upstream_mask=63, ai_schedule=None, upstream_copy=False, render_luid=None,
+           value_study=None, value_start=None):
+    if value_study is not None or value_start is not None:
+        if (not tuned or not test_args or not trace or value_study not in VALUE_STUDIES
+                or type(value_start) is not int or value_start < 0
+                or type(market_device) is not int or not 0 <= market_device <= 9
+                or any(x is not None for x in (post_study, producer_window, scope_study, ordered_batch,
+                                                upstream, ai_schedule, render_luid))
+                or cuda_capture or live_market or pop_jobs):
+            raise ValueError('Invalid isolated value study')
     if render_luid is not None and (not tuned or not test_args or not trace
             or not isinstance(render_luid, str) or len(render_luid) != 16
             or any(c not in '0123456789abcdef' for c in render_luid) or not int(render_luid, 16)):
@@ -103,6 +115,9 @@ def launch(exe, *, tuned=True, test_args=(), trace=None, visible=False, cuda_cap
     check_game(exe)
     cmd = [str(exe), *test_args]
     env = os.environ.copy()
+    env.pop('V3PERF_VALUE_STUDY', None)
+    env.pop('V3PERF_VALUE_DEVICE', None)
+    env.pop('V3PERF_WALL_ROWS', None)
     env.pop('V3PERF_ACTION_BATCH', None)
     env.pop('V3PERF_REGION_STOCK', None)
     env.pop('V3PERF_UPSTREAM', None)
@@ -137,6 +152,11 @@ def launch(exe, *, tuned=True, test_args=(), trace=None, visible=False, cuda_cap
         env['TMP'] = env['TEMP'] = str(LOCAL)
         if tuned and trace:
             env['V3PERF_TEST_TRACE'] = str(trace)
+            if value_study:
+                env.update(V3PERF_TASK_TEST=str(TASK_MODE | (1 << 46)),
+                           V3PERF_WALL_WIN=f'{value_start},{value_start+480}', V3PERF_WALL_ROWS='1',
+                           V3PERF_INNER_HOOKS='1', V3PERF_VALUE_DEVICE=str(market_device),
+                           V3PERF_VALUE_STUDY=str(VALUE_STUDIES[value_study]))
             if render_luid is not None:
                 env['V3PERF_BENCH_DXGI'] = render_luid
             if ai_schedule:

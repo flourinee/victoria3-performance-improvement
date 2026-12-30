@@ -26,7 +26,7 @@ from benchmark_errors import ErrorHistory
 from benchmark_install import resolve_exe, verify_install
 from benchmark_save import custom_window, read_date
 from v3 import (ALLOCATOR, DEPTHS, EXE_HASH, LOCAL, ORDERED, PIPELINES, STREAMS, TASK_MODE,
-                check_game, digest, launch, validate_ordered)
+                VALUE_STUDIES, check_game, digest, launch, validate_ordered)
 
 INPUT_HASH = 'd2f452420f2614053acde7f2a2fd8181d83923050d000a1b78e6f1ec807aee39'
 START = dt.datetime(1894, 2, 1)
@@ -409,7 +409,16 @@ def replay(profile, navy_copy=False, *, vulkan=False, late=False, war=None, year
            live_market=None, market_device=0, vram_stats=False, min_free_vram_mib=6144,
            pop_jobs=0, post_study=None, producer_window=None, scope_study=None, ordered_batch=None,
            ordered_depth=0, ordered_streams=3, ordered_pipeline='plain', upstream=None, upstream_mask=63,
-           ai_schedule=None, upstream_copy=False, verify_adapter=False, render_on_cuda=False):
+           ai_schedule=None, upstream_copy=False, verify_adapter=False, render_on_cuda=False,
+           value_study=None):
+    if value_study is not None:
+        if (profile != 'tuned' or save is None or value_study not in VALUE_STUDIES
+                or any(x is not None for x in (post_study, producer_window, scope_study, ordered_batch,
+                                                upstream, ai_schedule))
+                or vulkan or render_on_cuda or cuda_capture or live_market or pop_jobs
+                or type(market_device) is not int or not 0 <= market_device <= 9):
+            raise ValueError('Value study requires a separate DX11 tuned custom-save replay')
+        verify_adapter = True
     if render_on_cuda:
         if profile != 'tuned':
             raise ValueError('DXGI selection requires a tuned OrderedBatch test')
@@ -468,6 +477,13 @@ def replay(profile, navy_copy=False, *, vulkan=False, late=False, war=None, year
     folder = LOCAL / (profile + dt.datetime.now().strftime('_%Y%m%d_%H%M%S_%f'))
     if save is not None:
         meta, content = prepare_custom(save, user_dir, folder)
+        if value_study:
+            date = read_date(folder / 'save games/input.v3')
+            start = dt.datetime.fromisoformat(meta['start'])
+            # The first logged tick follows the save by six game hours.
+            from mp_compare import game_hour
+            meta.update(value_study=value_study, value_start=(game_hour(start)-game_hour(date))//6-1,
+                        market_device=market_device)
         fixture = LOCAL / 'custom-cache'
         fixture.mkdir(exist_ok=True)
     else:
@@ -680,7 +696,8 @@ def run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing, adap
                       ordered_streams=meta.get('ordered_streams', 3),
                       ordered_pipeline=meta.get('ordered_pipeline', 'plain'),
                       upstream=meta.get('upstream'), upstream_mask=meta.get('upstream_mask', 63),
-                      ai_schedule=meta.get('ai_schedule'))
+                      ai_schedule=meta.get('ai_schedule'), value_study=meta.get('value_study'),
+                      value_start=meta.get('value_start'))
         meta.update(pid=game.pid, exit_code=None, error_log_sha256=[])
         print(folder, game.pid, flush=True)
         command = game.cmdline()
@@ -691,7 +708,7 @@ def run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing, adap
             command = [exe.name, '-userdir=<isolated>', *command[2:]]
         meta.update(command=command, allocator=ALLOCATOR if tuned else {}, exe_sha256=digest(exe))
         if tuned:
-            meta.update(task_mode=TASK_MODE,
+            meta.update(task_mode=TASK_MODE | ((1 << 46) if meta.get('value_study') else 0),
                         queue_sha256=meta['files_verified'][str(Path('V3Performance/V3TaskQueue.dll'))])
         (folder / 'run.json').write_text(json.dumps(meta, indent=2))
         try:
@@ -777,6 +794,11 @@ def run_and_measure(options):
         start, checkpoint, _ = window(meta['year'], meta['month'])
         days = window_days(meta['year'], meta['month'])
     stats = measure(directory, start, days=days)
+    if meta.get('value_study'):
+        from value_study import inspect
+        stats['diagnostic_only'] = inspect(directory)
+        if stats['diagnostic_only']['mode'] != VALUE_STUDIES[meta['value_study']]:
+            raise ValueError('Value study mode mismatch')
     stats['state_sha256'] = state_digest(directory / 'save games/autosave.v3', checkpoint)
     if meta.get('vram_stats'):
         stats['vram'] = vram.summary(directory, *live_stats.bounds(directory, meta), meta['adapters'])
@@ -792,6 +814,8 @@ if __name__ == '__main__':
     parser.add_argument('profile', choices=['base', 'tuned'])
     parser.add_argument('--navy-copy', action='store_true')
     study = parser.add_mutually_exclusive_group()
+    study.add_argument('--value-study', choices=list(VALUE_STUDIES),
+                       help='仅 -TaskTiming -ValueStudy。估价分段、CUDA 旁路、州商品重合、生产耗时、连续列或双项增量核对')
     parser.add_argument('--ai-schedule', choices=action_batch.MODES,
                         help='仅 -AiSchedule 单机实验包，可搭配上游数值实验')
     parser.add_argument('--upstream', choices=upstream_stats.MODES, help='仅 -OrderedBatch，选择上游实验后端')

@@ -7,6 +7,9 @@
 #include <cstring>
 #include <type_traits>
 #include "market_rows.hpp"
+#ifdef V3_VALUE_STUDY
+#include "../profiling/value_study.hpp"
+#endif
 #ifdef V3_PROFILE
 #include "../scheduling/features.hpp"
 #include "../diag/mp_gui_diag.hpp"
@@ -90,14 +93,23 @@ __attribute__((noinline))
 inline
 #endif
 std::uint8_t cached_941960(const void* market, const void* good) {
+#ifdef V3_VALUE_STUDY
+    const auto start=value_study::query_begin();
+#endif
     auto& cache = tl_cache_941960.get();
     const std::uint64_t epoch = g_scope.epoch();
     std::uint8_t cached = 0;
     if (cache.lookup(epoch, market, good, cached)) {
+#ifdef V3_VALUE_STUDY
+        value_study::treaty(true,start);
+#endif
         record_hit(g_hits_941960, tl_cache_941960.pending);
         return cached;
     }
     const std::uint8_t result = orig_941960(market, good);
+#ifdef V3_VALUE_STUDY
+    value_study::treaty(false,start);
+#endif
     if (can_store(epoch)) {
         cache.store(epoch, market, good, result);
     }
@@ -111,6 +123,13 @@ std::uint8_t WINAPI on_941960(const void* market, const void* good) {
     const auto mp_flag = role();
     if (gate_941960(g_scope.usable(mp_flag), mp_flag, ret_rva, market, good))
         return cached_941960(market, good);
+#ifdef V3_VALUE_STUDY
+    if(ret_rva==0xdaa96f && !mp_flag) {
+        const auto r=orig_941960(market,good);
+        value_study::potential_gate(r!=0);
+        return r;
+    }
+#endif
     return orig_941960(market, good);
 }
 
@@ -120,6 +139,9 @@ __attribute__((noinline))
 inline
 #endif
 std::int64_t* cached_dd6260(const void* state, std::int64_t* out, const void* good) {
+#ifdef V3_VALUE_STUDY
+    const auto start=value_study::query_begin();
+#endif
     auto& cache = tl_cache_dd6260.get();
     const std::uint64_t epoch = g_scope.epoch();
 #ifdef V3_PROFILE
@@ -138,11 +160,17 @@ std::int64_t* cached_dd6260(const void* state, std::int64_t* out, const void* go
 #endif
     std::int64_t cached = 0;
     if (cache.lookup(epoch, state, good, cached)) {
+#ifdef V3_VALUE_STUDY
+        value_study::trade(state,good,cached,true,start);
+#endif
         *out = cached;
         record_hit(g_hits_dd6260, tl_cache_dd6260.pending);
         return out;
     }
     std::int64_t* const res = orig_dd6260(state, out, good);
+#ifdef V3_VALUE_STUDY
+    if(res==out) value_study::trade(state,good,*out,false,start);
+#endif
     if (res != nullptr && can_store(epoch)) {
         cache.store(epoch, state, good, *res);
     }
@@ -156,6 +184,14 @@ std::int64_t* WINAPI on_dd6260(const void* state, std::int64_t* out, const void*
     const auto mp_flag = role();
     if (gate_dd6260(g_scope.usable(mp_flag), mp_flag, ret_rva, state, out, good))
         return cached_dd6260(state, out, good);
+#ifdef V3_VALUE_STUDY
+    if(ret_rva==0xdaae68 && !mp_flag) {
+        value_study::potential_begin(state,good);
+        auto r=orig_dd6260(state,out,good);
+        value_study::potential_end(r,out);
+        return r;
+    }
+#endif
     return orig_dd6260(state, out, good);
 }
 

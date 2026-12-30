@@ -16,6 +16,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <cwchar>
+#include <memory>
+#include <new>
 #include <string>
 #include <tuple>
 #include "../scheduling/features.hpp"
@@ -24,6 +26,9 @@
 #include "../ai/updateai_commit_probe.hpp"
 #include "wall_profile.hpp"
 #include "schedule_trace.hpp"
+#ifdef V3_VALUE_STUDY
+#include "value_study.hpp"
+#endif
 
 namespace v3::wall_profile {
 
@@ -472,6 +477,36 @@ bool w6_skip_qev2 = false;
 unsigned long long win_start = 0;
 unsigned long long win_end = 999999;
 
+// Optional single-player window detail. Writers reserve disjoint rows and
+// publish once. The controller serializes only after the measured window.
+struct WindowRow {
+    std::atomic<bool> ready{};
+    unsigned long long tick{}, key{}, total{}, yielded{}, parallel{}, waited{};
+    long long start{};
+    bool nested{};
+};
+constexpr unsigned row_limit = 65536;
+std::unique_ptr<WindowRow[]> rows;
+std::atomic<unsigned> row_count{};
+bool rows_written{};
+
+void record_row(unsigned long long tick, uintptr_t key, long long start,
+                unsigned long long total, unsigned long long yielded,
+                unsigned long long parallel, unsigned long long waited, bool nested) {
+    const unsigned i = row_count.fetch_add(1, std::memory_order_relaxed);
+    if (i >= row_limit) return;
+    auto& r = rows[i];
+    r.tick = tick;
+    r.key = key;
+    r.start = start;
+    r.total = total;
+    r.yielded = yielded;
+    r.parallel = parallel;
+    r.waited = waited;
+    r.nested = nested;
+    r.ready.store(true, std::memory_order_release);
+}
+
 Agg stage_stats[kBuckets][ST_COUNT]{};
 TaskEntry task_table[kMaxTasks]{};
 std::atomic<unsigned long long> task_overflow{};
@@ -671,6 +706,9 @@ void parse_window_env() noexcept {
     if (!end2 || *end2 != L'\0' || b <= a) return;
     win_start = a;
     win_end = b;
+    wchar_t flag[2]{};
+    if (GetEnvironmentVariableW(L"V3PERF_WALL_ROWS", flag, 2) == 1 && flag[0] == L'1')
+        rows.reset(new (std::nothrow) WindowRow[row_limit]);
 }
 
 // ---------------- Core hooks ----------------
@@ -850,13 +888,20 @@ void WINAPI hook_on_execute(P self) {
     tls_tick_task_ticks = 0;
     tls_tick_last_task_key = 0;
 
+#ifdef V3_VALUE_STUDY
+    value_study::enter(exec_in_win);
+#endif
     orig_on_execute(self);
+#ifdef V3_VALUE_STUDY
+    value_study::leave();
+#endif
 
     const long long t_exit = qpc_now();
     const unsigned long long total = pos_dt(t_enter, t_exit);
     const unsigned long long excl =
         total > tls_tick_task_ticks ? (total - tls_tick_task_ticks) : 0ULL;
     record_stage(ST_EXEC_TOTAL, total, exec_in_win);
+    if (rows && exec_in_win) record_row(cur_tick, 0, t_enter, total, 0, 0, 0, prev_in_exec);
     record_stage(ST_EXEC_EXCL, excl, exec_in_win);
     prev_last_task_key.store(tls_tick_last_task_key, std::memory_order_relaxed);
     last_exec_qpc.store(t_exit, std::memory_order_relaxed);
@@ -951,6 +996,9 @@ void WINAPI hook_task_exec(P logic, const Byte* task) {
     tls_task_dtor_wait_ticks = saved_d;
 
     record_stage(ST_TASK_SUM, total, w);
+    if (rows && w)
+        record_row(ticks_seen.load(std::memory_order_relaxed) - 1, key, t0, total,
+                   y_ticks, p_ticks, d_ticks, prev_in_task || !tls_in_exec);
     if (tls_in_exec) {
         tls_tick_task_ticks += total;
         tls_tick_last_task_key = key;
@@ -1207,6 +1255,9 @@ P WINAPI on_c86710(P out, const Byte* args, P breakdown) {
     // The original takes an immediate exit on equality, even for nonzero bounds.
     const bool empty = load<uint64_t>(args + 0x20) == load<uint64_t>(args + 0x30);
     ScoreTimer timer(ScoreBatch::estimate, empty ? ScoreBatch::estimate_empty : ScoreBatch::count);
+#ifdef V3_VALUE_STUDY
+    value_study::Scope profile(!empty && in_window_now());
+#endif
     return orig_c86710(out, args, breakdown);
 }
 
@@ -1217,6 +1268,14 @@ P WINAPI on_c8d1d0(P out, P market, P good) {
     const bool direct = tls_score.current == ScoreBatch::kind1 && site == image + 0x164fd7e;
     if (!nested && !direct) return orig_c8d1d0(out, market, good);
     ScoreTimer timer(nested ? ScoreBatch::market_init : ScoreBatch::market_direct);
+#ifdef V3_VALUE_STUDY
+    if(nested){
+        value_study::switch_stage(value_study::Quote);
+        auto r=orig_c8d1d0(out,market,good);
+        value_study::switch_stage(value_study::Init);
+        return r;
+    }
+#endif
     return orig_c8d1d0(out, market, good);
 }
 
@@ -1225,7 +1284,14 @@ P WINAPI on_1043ce0(P out, P good, P state, P maps, P orig_map, P state_s) {
     if (tls_score.current != ScoreBatch::estimate || __builtin_return_address(0) != image + 0xc877e6)
         return orig_1043ce0(out, good, state, maps, orig_map, state_s);
     ScoreTimer timer(ScoreBatch::need_delta);
+#ifdef V3_VALUE_STUDY
+    value_study::switch_stage(value_study::Delta);
+    auto r=orig_1043ce0(out,good,state,maps,orig_map,state_s);
+    value_study::switch_stage(value_study::MapReads);
+    return r;
+#else
     return orig_1043ce0(out, good, state, maps, orig_map, state_s);
+#endif
 }
 
 bool install_score_hooks(Byte* base) {
@@ -2166,6 +2232,10 @@ bool prepare(unsigned char* base, bool enabled, bool hook_inner_stages, uint64_t
     wchar_t inner[2]{};
     score_profile = GetEnvironmentVariableW(L"V3PERF_INNER_HOOKS", inner, 2) == 1 && inner[0] == L'1';
     if ((hook_inner_stages || score_profile) && !install_score_hooks(base)) return false;
+#ifdef V3_VALUE_STUDY
+    if (score_profile && active_mode == (feature::player | feature::wall_profile) &&
+        rows && !value_study::prepare(base)) return false;
+#endif
     if (hook_inner_stages) {
         if (!install_inner_hooks(base)) return false;
         inner_hooked = true;
@@ -2176,6 +2246,25 @@ bool prepare(unsigned char* base, bool enabled, bool hook_inner_stages, uint64_t
 
 void flush(const wchar_t* path) {
     if (!active.load(std::memory_order_acquire) || !path || !path[0] || qpf <= 0) return;
+    if (rows && !rows_written && win_end_qpc.load(std::memory_order_acquire)) {
+        const auto count = row_count.load(std::memory_order_acquire);
+        const auto name = std::wstring(path) + L".rows";
+        const auto pending = name + L".tmp";
+        if (auto* out = _wfopen(pending.c_str(), L"w")) {
+            std::fprintf(out, "# rows=%u capacity=%u qpf=%lld\n", count, row_limit, qpf);
+            std::fprintf(out, "tick,key,start,total,yield,parallel,wait,nested\n");
+            bool ok = true;
+            for (unsigned i = 0; i < count && i < row_limit; ++i) {
+                const auto& r = rows[i];
+                if (!r.ready.load(std::memory_order_acquire)) { ok = false; break; }
+                std::fprintf(out, "%llu,%llx,%lld,%llu,%llu,%llu,%llu,%d\n",
+                             r.tick, r.key, r.start, r.total, r.yielded, r.parallel, r.waited, int(r.nested));
+            }
+            ok = ok && !std::ferror(out);
+            if (std::fclose(out) == 0 && ok)
+                rows_written = MoveFileExW(pending.c_str(), name.c_str(), MOVEFILE_REPLACE_EXISTING);
+        }
+    }
     std::wstring tmp = std::wstring(path) + L".tmp";
 
     FILE* f = _wfopen(tmp.c_str(), L"w");
@@ -2190,6 +2279,9 @@ void flush(const wchar_t* path) {
                  cnpm_type_overflow.load(std::memory_order_relaxed));
 
     if (score_profile) std::fprintf(f, "# w8_score=1 full_inner=%d\n", inner_hooked ? 1 : 0);
+#ifdef V3_VALUE_STUDY
+    value_study::report(f,win_end_qpc.load()!=0);
+#endif
     write_bucket(f, 0, "all");
     if (win_start > 0 || win_end < 999999) {
         write_bucket(f, 1, "window");

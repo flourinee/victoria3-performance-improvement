@@ -1,4 +1,4 @@
-param([switch]$TaskTiming, [string]$Toolchain = $env:V3_TOOLCHAIN,
+param([switch]$TaskTiming, [switch]$ValueStudy, [string]$Toolchain = $env:V3_TOOLCHAIN,
       [switch]$QueueRuns, [switch]$QueueRanges, [switch]$LiveMarket,
       [switch]$PostStudy, [switch]$ProducerWindow, [switch]$ScopeStudy, [switch]$OrderedBatch, [switch]$AiSchedule)
 $ErrorActionPreference = 'Stop'
@@ -69,6 +69,28 @@ if ($PostStudy) {
     if ($LASTEXITCODE) { throw 'Post-study gate failed' }
 }
 $liveFlags = @()
+if ($ValueStudy) {
+    if (!$TaskTiming -or !$env:CUDA_PATH -or $QueueRuns -or $QueueRanges -or $LiveMarket -or
+        $PostStudy -or $ProducerWindow -or $ScopeStudy -or $OrderedBatch -or $AiSchedule) {
+        throw 'Build ValueStudy only with TaskTiming and the CUDA toolkit'
+    }
+    & .\scripts\build_market_ptx.cmd values
+    if ($LASTEXITCODE) { throw 'Value study PTX build failed' }
+    $ptx = Get-Content .local/live_basis.ptx -Raw
+    if ($ptx -notmatch '\.entry producer_eval\(' -or $ptx -notmatch '\.entry value_patch\(' -or $ptx -notmatch '\.entry value_query\(' -or
+        $ptx.Contains(')v3ptx"')) { throw 'Invalid value study PTX' }
+    ('static constexpr char market_ptx[]=R"v3ptx('+$ptx+')v3ptx";') |
+        Set-Content .local/live_ptx.inc -Encoding ascii
+    Build-Target native/cuda/value_bank_test.cpp -o .local/value_bank_test.exe
+    & .local/value_bank_test.exe
+    if ($LASTEXITCODE) { throw 'Shared value bank test failed' }
+    Build-Target -I.local -isystem "$env:CUDA_PATH/include" native/cuda/value_service_test.cpp -o .local/value_service_test.exe
+    Build-Target native/cuda/producer_columns_test.cpp -o .local/producer_columns_test.exe
+    & .local/producer_columns_test.exe
+    if ($LASTEXITCODE) { throw 'Producer columns tests failed' }
+    Build-Target -I.local -isystem "$env:CUDA_PATH/include" -DV3_DRIVER_TEST native/cuda/producer_columns_test.cpp -o .local/producer_gpu_test.exe
+    $liveFlags = @('-DV3_VALUE_STUDY','-I.local','-isystem',"$env:CUDA_PATH/include",'native/profiling/value_study.cpp')
+}
 if ($AiSchedule) {
     if ($TaskTiming -or $QueueRanges -or $QueueRuns -or $LiveMarket -or $PostStudy -or $ScopeStudy -or $ProducerWindow) {
         throw 'AiSchedule can only be combined with OrderedBatch'

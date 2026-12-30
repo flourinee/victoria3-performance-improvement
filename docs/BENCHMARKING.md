@@ -781,6 +781,70 @@ python -B scripts/compare.py ".local/<base_run>" ".local/<tuned_run>"
 
 1.15.3 的一个 120 天单机样本有 267 个任务键。旧表只能记录 256 个，文件头报告 58 次溢出，统计窗口内漏记 38 次。扩至 512 后，原 256 项次数不变，新增 11 项，窗口明细和总计均为 30,853 次。换存档或版本后仍须检查。
 
+### 逐 Tick 任务诊断
+
+适用于 1.15.3 单机自选存档、独立游戏副本和 `-TaskTiming` 构建。先跑无补丁参考，按 `ticks.csv` 中仅含 `Processing Tick:` 的行从零计数，找出起止日期对应的序号。用 365 天历法，窗口左闭右开。不要把零点前后的两个日志时点都计为任务执行。
+
+常规基准会清理实验变量。按下节的单项实验方式，仅在隔离副本的 tuned 子进程环境清理后设置以下参数，同时让诊断运行记录的 `task_mode` 与实际掩码一致。普通入口和正式比较器保持原样。
+
+| 参数 | 主诊断 | 就业旁路复核 |
+|---|---|---|
+| `V3PERF_TASK_TEST` | `3816377782659745796`（player 加 wall_profile） | `8428063801087133700`（另加会话保护） |
+| `V3PERF_WALL_ROWS` | 1 | 1 |
+| `V3PERF_WALL_WIN` | 1904 档 `94,574`，1936 档 `123,603` | 同一输入同一窗口 |
+| `V3PERF_INNER_HOOKS` | 1，启用投资评分细分 | 0 |
+| `V3PERF_TEST_SCHEDULER`、`V3PERF_EMPLOYMENT` | 两项均不设置 | 两项均为 1 |
+
+主诊断头应有 `w8_score=1 full_inner=0`，表示投资探针开启，互斥的整组内层钩子关闭。就业旁路另从对应进程的 `session_exit` 核对 `employment_candidates`，要求 `mode=1 role=0 native=calls applied=0`。该项是全进程统计。不要把两组诊断时长相除报告收益。
+
+在[原生计时器](../native/profiling/wall_profile.cpp)中，只有显式给出有效窗口和逐行开关才在初始化时分配空间。最多 65,536 行，包含每个 Tick 的执行区间（键 0）和任务区间。到达窗口右端后由控制线程输出 `engine.csv.timings.wall_profile.rows`。至少继续运行到下一次控制线程采样。使用[复算器](../scripts/weekly_profile.py)分别处理两组。
+
+```powershell
+python -B scripts/weekly_profile.py <1904运行目录> <1936运行目录> --output .local/weekly
+```
+
+`tasks.csv` 含注册表的全部 272 项，未触发的任务保留零次数和空耗时。`week_ms` 是周结算 00 至 06 时调用总和，`daily_ms` 是其他日期同一时段，`other_ms` 是余下三个时段。`active_ms` 由外层减去让出和已计并行区得到，可能包含等待。`dtor_wait_ms` 与其他项重叠，不再相加。`ticks.csv` 逐 Tick 区分日志时长、执行段与任务和，`month_start` 标记月初。`stages.csv` 是各探针的累计值，父子或跨线程时间可能重叠。
+
+复算器检查输入摘要、进程、掩码、时点、容量、任务键、计数、计时与区间重叠，并用州需求、就业和世界市场核对实际周相位。另核对挂载、错误多重集与检查点。复算成功只说明计时可解释，不能替代模拟一致性验收。见[两档实测](RESULTS.md#1904-与-1936-的逐任务实测)。
+
+### 估价分段与三路常驻旁路
+
+只在隔离的 Windows 1.15.3 单机副本运行。用 UCRT64、CUDA Toolkit 和 x64 MSVC 构建 `./build.ps1 -TaskTiming -ValueStudy`，按贡献指南核对入口及安装清单。单独运行 `.local/value_service_test.exe 1` 验证设备 1 的三批数值和冷热页，换卡时同步修改序号。启动前用 `nvidia-smi` 核对 WDDM、PCI 地址和余量。选取实际承担 DX11 的卡，本选项只核对设备，不改变系统显卡偏好。
+
+各存档先独立跑无补丁参考。以下 `$opts` 复用自选档的 `--game-dir`、`--save` 和 `--user-dir` 参数，三个命令分别启动独立进程。
+
+```powershell
+python -B scripts/benchmark.py tuned @opts --market-device 1 --value-study timing
+python -B scripts/benchmark.py tuned @opts --market-device 1 --value-study shadow
+python -B scripts/benchmark.py tuned @opts --market-device 1 --value-study shared
+python -B scripts/value_study.py <同构建的运行目录...> --output .local/value-report
+```
+
+命令启用上述主诊断掩码和评分计时，自动从输入日期推算下月首日的起始序号。若首个游戏时点或周相位不符，重新核对日志。只在明确指定时设置 `V3PERF_VALUE_STUDY`。复算器要求同一个任务 DLL，每档每模式一轮，不同构建或复跑用不同输出目录。原始记录只保存在本地。
+
+- `timing`（1）按线程伪随机抽取约 1/16 的非空估价，分段计时。先看 `values.json` 的全量计数，再看 `segments.csv` 的样本占比。`calls` 是进入该计时区间的次数，初始化在内部报价返回后还会再次进入。宽度直方图最后一项为至少 9 件，首读直方图上界依次为 1、5、20、100 微秒，最后一项含 100 微秒及以上。
+- `shadow`（2）保留相同的抽样点，在游戏使用结果后复算两次比值、约 1/64 的州商品成本以及世界市场第二段合入。用 `value.device` 的 LUID 核对渲染设备。检查队列首尾相等、零丢弃、三路均覆盖、CPU 与两种 GPU 输出对原生差异均为零。单列拒收，不能把跳过的输入当成已校验。
+- `shared`（3）另测估价准备中的嵌套构造、交易查询和世界市场第三段。第三段抽取约 1/8 的非空合入，额外验证州句柄。查询计时抽约 1/128 次，顺序为市场未命中、市场命中、成本未命中、成本命中。止于查表返回或原生函数返回，不含后续缓存登记和旁路采集。
+
+观测线程和控制线程分别计量。控制线程上的常驻组多一段精确目录比较，比较全量时须加回 `pack_ms`。两种 GPU 算法使用独立设备页，轮换执行顺序。相同输入的 CPU 只计数值计算。停用本实验后按原流程卸载隔离包。即使所有数值通过也不能代替存档及错误核对。见[实际结果](RESULTS.md#估价余量与三路常驻数据)。
+
+#### 数据生产点的三组诊断
+
+同样使用隔离的 `-TaskTiming -ValueStudy` 包，实机前先运行 `.local/producer_gpu_test.exe 1`。三条数值路径各测试 381,000 行，包含环形缓冲跨界、定点边界、CPU 及两种传输方式核对。各模式按独立进程运行，不要将带旁路的耗时混入发布测速。
+
+```powershell
+python -B scripts/benchmark.py tuned @opts --market-device 1 --value-study producers
+python -B scripts/benchmark.py tuned @opts --market-device 1 --value-study columns
+python -B scripts/benchmark.py tuned @opts --market-device 1 --value-study routes
+python -B scripts/value_study.py <同一构建的诊断目录...> --output .local/producer-report
+```
+
+- `producers`（4）只计时。核对 `regions.csv` 的工作表最终生成及清理次数、第三段派发、尾段和实际工作项。工作项累计时间可大于派发墙钟。部分区间包含子调用，不能全部相加。早期构建没有单列 `producer.assembly`，只能在同一轮内对已有区间比较。
+- `columns`（5）使用[生产点数值列](GPU_FIELD_CONTRACTS.md#在生产点生成连续列)。每条路径有 262,144 个行槽。控制线程按整组发布次序读取最多 8,192 行，过环形边界时拆成两次传输。每批 CPU 读同一对输入列；GPU 交替测试从两列分别上传和先连续复制再一次上传。后者总成本为 `pack_ms + staged_ms`，前者为 `direct_ms`。两种方式每行均上传 16 字节并回传 8 字节。取数与消费点验证另外计时。设备只复算已消费的数值，控制线程的批量不能用作实时任务宽度。
+- `routes`（6）只对尾段约 1/32 的工作项做候选表对照；所用运算仍是两列定点加法，输出标记为 `overlay`。逐次核对 8 个位图及未修改的有效项，在原生消费前记录两处增量对应的结果。另按归一化函数单次调用，在 128 个直接映射槽里检查同一对象和完整键是否再次返回相同表地址。冲突会减少命中计数，地址相同不保证内容相同。
+
+复算时检查 `head=tail`、`published=rows=head−cancelled`、`dropped=0`、三组数值差异均为零，以及设备 LUID 与进程 3D 引擎一致。拒收、源数据改变和取消必须另列。工作表生成后到缩放的间隔是主机观测值，真实因子仍要等缩放调用才能取得。见[两档生产点实测](RESULTS.md#生产点连续列与贸易潜力)。
+
 ## 单项优化实验
 
 普通命令运行默认组合。`scripts/benchmark.py` 启动时清除外部 `V3PERF_*`，`Play.exe` 也会清除实验设置。只在终端设置 `V3PERF_TASK_TEST` 无法完成单项实验。
