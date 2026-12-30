@@ -68,7 +68,210 @@ extern "C" __global__ void project_market_orders(const mp::Packet* p,const mp::B
 }
 
 #ifdef V3_ORDERED_BATCH
+#include "../scheduling/resident_columns.hpp"
+#include "../scheduling/need_columns.hpp"
+#include "../scheduling/phase_columns.hpp"
+namespace {
+__device__ __forceinline__ unsigned poll_need(unsigned* ptr){
+    unsigned value;
+    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(value) : "l"(ptr) : "memory");
+    return value;
+}
+__device__ __forceinline__ void finish_need(unsigned* ptr,unsigned value){
+    asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(ptr),"r"(value) : "memory");
+}
+__device__ __forceinline__ unsigned long long need_time(){
+    unsigned long long value;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(value));
+    return value;
+}
+}
+
+// Striped task queue. A warp takes its next ticket without waiting for
+// the previous state's caller. Bank is never mapped to the game process.
+extern "C" __global__ void phase_service(v3::phase::In* src,v3::phase::Bank* bank,
+                                        v3::phase::Out* dst,unsigned duration){
+    using namespace v3::phase;
+    const unsigned t=threadIdx.x,ch=blockIdx.x;
+    const auto stop=need_time()+duration;
+    __shared__ unsigned long long sum[cols];
+    unsigned ticket=0,serial=0;
+    if(!t)ticket=dst->cursor[ch]+ch+1;
+    for(;;){
+        unsigned quit=0;
+        if(!t){
+            unsigned delay=64;
+            auto* flag=&src->work[(ticket-1)&(ring-1)].ticket;
+            while(poll_need(flag)!=ticket){
+                if(need_time()>=stop)break;
+                __nanosleep(delay);
+                if(delay<2048)delay*=2;
+            }
+            quit=need_time()>=stop;
+        }
+        if(__shfl_sync(0xffffffffu,quit,0))return;
+        const auto id=(__shfl_sync(0xffffffffu,ticket,0)-1)&(ring-1);
+        __syncwarp();
+        const auto job=src->work[id].job;
+        if(job.kind==Demand){
+            const auto& s=src->state[job.index];
+            sum[t]=0;
+            __syncwarp();
+            for(unsigned i=t;i<s.count;i+=32){
+                const auto& r=src->row[s.row+i];
+                dst->total[s.row+i]=v3::dual::plus(r.a,r.b);
+                const auto value=v3::needs::coefficient(s.rules,r);
+                for(unsigned j=0;j<r.count();++j){
+                    const auto& term=src->item[s.item+r.first+j];
+                    atomicAdd(sum+term.key,static_cast<unsigned long long>(
+                        v3::market_delta_fast::fixed_mul_100k(value,term.weight)));
+                }
+            }
+            __syncwarp();
+            bank->state[job.index].x[t]=dst->state[job.index].x[t]=I(sum[t]);
+        }else follow(*src,*bank,*dst,job,t,32);
+        __syncwarp();
+        if(!t){
+            auto& receipt=dst->done[id];
+            dst->cursor[ch]+=channels;
+            receipt.serial=++serial;
+            finish_need(&receipt.ack,ticket);
+            ticket+=channels;
+        }
+        __syncwarp();
+    }
+}
+
+// One warp per channel. The service immediately queues another bounded
+// dispatch on the same stream. Outstanding tickets survive the handoff.
+extern "C" __global__ void persistent_needs(v3::needs::Requests* send,
+                                            v3::needs::Replies* receive,unsigned lifetime){
+    using namespace v3::needs;
+    auto& request=send->slot[blockIdx.x];
+    auto& reply=receive->slot[blockIdx.x];
+    __shared__ unsigned long long sums[width];
+    const unsigned t=threadIdx.x;
+    unsigned done=0,serial=0;
+    const auto end=need_time()+lifetime;
+    if(!t)done=poll_need(&reply.ack);
+    for(;;){
+        unsigned ticket=0,quit=0;
+        if(!t){
+            unsigned delay=64;
+            while((ticket=poll_need(&request.ticket))==done){
+                if(need_time()>=end)break;
+                __nanosleep(delay);
+                if(delay<2048)delay*=2;
+            }
+            quit=need_time()>=end;
+        }
+        if(__shfl_sync(0xffffffffu,quit,0))return;
+        __syncwarp();
+        const auto& in=request.payload;
+        for(unsigned k=t;k<in.cols;k+=32)sums[k]=0;
+        __syncwarp();
+        for(unsigned i=t;i<in.rows;i+=32){
+            const auto& r=in.row[i];
+            const auto coefficient_value=coefficient(in.rules,r);
+            for(unsigned j=0;j<r.count();++j){
+                const auto& item=in.item[r.first+j];
+                const auto term=v3::market_delta_fast::fixed_mul_100k(coefficient_value,item.weight);
+                atomicAdd(sums+item.key,static_cast<unsigned long long>(term));
+            }
+        }
+        __syncwarp();
+        for(unsigned k=t;k<in.cols;k+=32)reply.answer.x[k]=I(sums[k]);
+        __syncwarp();
+        if(!t){
+            done=ticket;
+            reply.serial=++serial;
+            finish_need(&reply.ack,done);
+        }
+        __syncwarp();
+    }
+}
+// Each add is modulo 2^64, exactly as the state accumulator. Rounding
+// happens before the reduction. No partial result crosses the PCIe link.
+extern "C" __global__ void state_needs(const v3::needs::Wire* wire,void*,v3::needs::Results* out){
+    using namespace v3::needs;
+    const auto& job=wire->jobs[blockIdx.x];
+    __shared__ unsigned long long sums[width];
+    const unsigned t=threadIdx.x;
+    if(t<job.cols)sums[t]=0;
+    __syncthreads();
+    for(unsigned i=t;i<job.rows;i+=blockDim.x){
+        const U* a=wire->words+job.row+5*i;
+        const Row row{I(a[0]),I(a[1]),I(a[2]),I(a[3]),unsigned(a[4]),unsigned(a[4]>>32)};
+        const I k=coefficient(job.rules,row);
+        for(unsigned j=0;j<row.count();++j){
+            const auto* item=wire->words+job.items+2*(row.first+j);
+            const I term=v3::market_delta_fast::fixed_mul_100k(k,I(item[0]));
+            atomicAdd(sums+unsigned(item[1]),static_cast<unsigned long long>(term));
+        }
+    }
+    __syncthreads();
+    if(t<job.cols)out->value[job.out+t]=I(sums[t]);
+}
+namespace res=v3::resident;
+extern "C" __global__ void resident_patch(const res::Packet* p,res::Store* s,res::Result*){
+    res::apply(*p,*s,blockIdx.x*blockDim.x+threadIdx.x);
+}
+extern "C" __global__ void resident_main(const res::Packet* p,res::Store* s,res::Result* out){
+    res::produce(*p,*s,*out,blockIdx.x*blockDim.x+threadIdx.x);
+}
+extern "C" __global__ void resident_score(const res::Packet* p,res::Store* s,res::Result* out){
+    res::consume(*p,*s,*out,blockIdx.x*blockDim.x+threadIdx.x);
+}
+#include "../scheduling/census.hpp"
+#include "../scheduling/census_mask.hpp"
+#include "../scheduling/census_bank.hpp"
+extern "C" __global__ void census_resident(const v3::census::bank::Job* jobs,
+                                            const v3::census::I* input,
+                                            v3::census::I* output){
+    const auto job=jobs[blockIdx.x];
+    v3::census::bank::patch(job,input,output,threadIdx.x,blockDim.x);
+    __syncthreads();
+    v3::census::bank::compute(job,threadIdx.x,blockDim.x);
+    __syncthreads();
+    v3::census::bank::emit(job,output,threadIdx.x,blockDim.x);
+}
+extern "C" __global__ void census_sparse(const v3::census::sparse::Packet* in,
+                                         v3::census::sparse::Reply* out){
+    v3::census::sparse::column(*in,*out,blockIdx.x,threadIdx.x);
+}
+extern "C" __global__ void census_columns(const v3::census::Input* in,v3::census::Output* out){
+    v3::census::column(*in,*out,blockIdx.x,threadIdx.x);
+}
+#include "../scheduling/dual_columns.hpp"
+extern "C" __global__ void dual_columns(const v3::dual::Wave* wave,v3::dual::I* pages,
+                                       v3::dual::Output* result){
+    for(unsigned i=threadIdx.x;i<wave->part[blockIdx.x].h.n;i+=blockDim.x)
+        v3::dual::execute(*wave,blockIdx.x,i,pages,*result);
+}
 #include "upstream.hpp"
+#include "hot_batch.hpp"
+namespace hot=v3::hot;
+extern "C" __global__ void hot_segments(const hot::Input* p, hot::Results* output) {
+    const auto d=p->parts[blockIdx.x];
+    const unsigned t=threadIdx.x, i=t+d.first;
+    if(!(d.mask&p->mask))return;
+    if(!(d.mask&hot::Score)){
+        hot::other(*p,d,i,*output);
+        return;
+    }
+    __shared__ hot::Best winners[hot::tile];
+    winners[t]=i<d.rows?hot::value(*p,d,i):hot::none();
+    __syncthreads();
+    for(unsigned stride=hot::tile/2;stride;stride/=2){
+        if(t<stride)winners[t]=hot::best(winners[t],winners[t+stride]);
+        __syncthreads();
+    }
+    if(!t){
+        auto out=output->y+d.out+2*(d.first/hot::tile);
+        out[0]=winners[0].score;
+        out[1]=winners[0].index;
+    }
+}
 namespace up=v3::upstream;
 // One independent packet per CTA, one dispatch for a wave of already offered
 // slots. Only numeric buffers registered by the worker are device-visible.

@@ -1,6 +1,9 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include "upstream_driver.hpp"
+#include "../scheduling/dual_runtime.hpp"
+#include "hot_study.hpp"
+#include "hot_driver.hpp"
 #include "../scheduling/session_reset.hpp"
 #include <MinHook.h>
 #include <atomic>
@@ -50,6 +53,7 @@ template<class T> void put(void* p,size_t off,T v){
 }
 bool live(U generation){
     return online.load(std::memory_order_acquire) && !failure.load() &&
+        (mode!=WideVerify || (hot::ready() && !hot::error())) &&
         session_reset::generation()==generation &&
         !__atomic_load_n(base+0x5c9d578,__ATOMIC_ACQUIRE);
 }
@@ -69,13 +73,21 @@ struct Slot {
 };
 constexpr unsigned slots=max_group;
 alignas(4096) Slot queue[slots]{};
+// Only the ready experiment reserves a full wave of asynchronous samples.
+// Keep matrix slots independent; their scratch indices always refer to queue.
+constexpr unsigned extras=hot::limit/scalar_batch;
+static_assert(extras*scalar_batch==hot::limit);
+std::unique_ptr<Slot[]> samples;
 std::atomic<unsigned> ticket{};
 Slot* claim(U generation,bool scalar=false){
     unsigned start=ticket.fetch_add(1,std::memory_order_relaxed);
     // Leave matrix slots available during bursts of speculative scalar work.
-    const unsigned first=scalar?12:0;
-    for(unsigned i=0;i<slots-first;i++){
-        Slot& s=queue[first+(start+i)%(slots-first)];
+    const bool separate=scalar && (mode==ReadyBatch || mode==NoWait);
+    const unsigned first=scalar && !separate?12:0;
+    auto* pool=separate?samples.get():queue+first;
+    const unsigned count=separate?extras:slots-first;
+    for(unsigned i=0;i<count;i++){
+        Slot& s=pool[(start+i)%count];
         unsigned free=Free;
         if(s.phase.compare_exchange_strong(free,Held)){
             s.generation=generation;
@@ -96,8 +108,26 @@ U frequency{};
 std::atomic<bool> notified{},occupied{};
 A waves{},grouped{},largest{},skipped{},tail_words{},mapped_bytes{};
 A delay[Count]{};
-bool verification(){return mode==Verify || mode==FusedVerify;}
+bool verification(){return mode==Verify || mode==FusedVerify || mode==WideVerify;}
 bool fused(){return mode==FusedVerify || mode==Fused || mode==Gated;}
+bool hot_mode(){return mode>=WideVerify && mode<=ModEmpty;}
+A ready_rows{},ready_peak{},ready_mixed{},ready_large{},ready_mask{};
+struct ReadyBuffer {
+    hot::Input input;
+    hot::Results result;
+    Slot* owner[slots+extras];
+    unsigned offset[slots+extras],count{};
+    U generation{};
+    bool append_slot(Slot& s){
+        const auto& shape=s.packet.s;
+        if(count && generation!=s.generation)return false;
+        const auto kind=shape.kind==Growth?hot::Population:shape.kind==Modifier?hot::Factor:hot::Demand;
+        const auto start=input.outputs;
+        if(!hot::append(input,kind,shape.rows,shape.cols,s.packet.x))return false;
+        generation=s.generation;owner[count]=&s;offset[count++]=start;
+        return true;
+    }
+};
 void publish(Slot& s){
     const auto k=s.packet.s.kind;
     const auto t=(clock_ticks()-s.issued)*1000000000ULL/frequency;
@@ -119,9 +149,16 @@ void publish(Slot& s){
 DWORD WINAPI service(void*){
     Device gpu;
     Group group;
+    hot::DeviceBatch device_batch;
+    std::unique_ptr<ReadyBuffer> buffer;
     if(!gpu.init(ordinal)){failure.store(gpu.d.error?gpu.d.error:-2);return 1;}
     if(fused() && !group.init(gpu.d,queue,sizeof(queue),force_copy)){failure.store(-20);return 1;}
-    mapped_active.store(group.mapped!=0);
+    if(mode==ReadyBatch || mode==NoWait){
+        samples.reset(new(std::nothrow) Slot[extras]);
+        buffer.reset(new(std::nothrow) ReadyBuffer{});
+        if(!samples || !buffer || !device_batch.init(gpu.d,force_copy)){failure.store(-25);return 1;}
+    }
+    mapped_active.store(group.mapped!=0 || device_batch.mapped);
     online.store(true);
     for(;;){
         if(WaitForSingleObject(wake,INFINITE)!=WAIT_OBJECT_0){failure.store(-3);return 1;}
@@ -129,18 +166,50 @@ DWORD WINAPI service(void*){
         occupied.store(true);
         Work wave{};
         Slot* ready[slots];
-        Slot* ordinary[slots];
+        Slot* ordinary[slots+extras];
         unsigned n=0,other=0;
-        for(auto& s:queue){
+        auto dispatch=[&](){
+            auto& b=*buffer;
+            if(!b.count)return true;
+            if(live(b.generation)){
+                if(!device_batch.run(b.input,b.result)){failure.store(-26);return false;}
+                const U src=offsetof(hot::Input,x)+b.input.words*sizeof(I),dst=b.input.outputs*sizeof(I);
+                if(device_batch.mapped)mapped_bytes+=src+dst;
+                else {h2d+=src;d2h+=dst;}
+                ++waves;grouped+=b.count;ready_rows+=b.input.rows;
+                if(b.count>largest.load())largest=b.count;
+                if(b.input.rows>ready_peak.load())ready_peak=b.input.rows;
+                if(b.input.rows>hot::threshold)++ready_large;
+                if(!hot::single(b.input.mask))++ready_mixed;
+                ready_mask.fetch_or(b.input.mask);
+                for(unsigned i=0;i<b.count;i++){
+                    auto& s=*b.owner[i];
+                    std::memcpy(s.answer.y,b.result.y+b.offset[i],s.packet.s.outputs()*sizeof(I));
+                }
+            }
+            for(unsigned i=0;i<b.count;i++)publish(*b.owner[i]);
+            hot::clear(b.input);b.count=0;
+            return true;
+        };
+        for(unsigned index=0; index<slots+(buffer?extras:0); ++index){
+            Slot& s=index<slots?queue[index]:samples[index-slots];
             unsigned a=Offered;
             if(!s.phase.compare_exchange_strong(a,Running))continue;
             auto shape=s.packet.s;
             if(!live(s.generation)){publish(s);continue;}
+            if(buffer && shape.kind!=Navy){
+                if(!buffer->append_slot(s)){
+                    if(!dispatch())return 1;
+                    if(!buffer->append_slot(s))ordinary[other++]=&s;
+                }
+                continue;
+            }
             if(!fused() || !mappable(shape)){ordinary[other++]=&s;continue;}
             ready[n]=&s;
             wave.parts[n++]={&s.packet,&s.answer,s.jobs};
             if(group.mapped)mapped_bytes+=offsetof(Packet,x)+8*(shape.words()+shape.outputs());
         }
+        if(buffer && !dispatch())return 1;
         if(n){
             // Never reclaim in-flight pages on a failed synchronization.
             // A failed worker is terminal for this session.
@@ -186,7 +255,7 @@ void retire(Slot& s){
 bool receive(Slot& s,Kind k){
     offer(s,false);
     const auto shape=s.packet.s;
-    const auto until=s.issued+(frequency*(fused()?50:250)+999999)/1000000;
+    const auto until=s.issued+(frequency*((fused() || mode==ReadyBatch)?50:250)+999999)/1000000;
     if(s.jobs<shape.jobs()){
         for(unsigned i=shape.jobs();i>s.jobs;--i)
             calculate(s.packet,nullptr,s.expected,i-1);
@@ -223,7 +292,7 @@ thread_local Matrix pending[4]{};
 First scratch[slots][max_words]{};
 using Resolve=P(WINAPI*)(const unsigned*);
 using Manager=P*(WINAPI*)();
-bool market(Matrix& w,Registers& r){
+bool market(Matrix& w,Registers& r,I* sum=nullptr){
     auto market=P(r.r15), db=P(r.rbx);
     if(read<P>(P(r.sp),0x68)!=base+0x10847cc || !market || !db || read<int>(db,0xf08))return false;
     const unsigned cols=read<unsigned>(db,0x8c), count=read<unsigned>(market,0x7bc);
@@ -234,21 +303,41 @@ bool market(Matrix& w,Registers& r){
        read<unsigned>(market,0x85c)!=cols || !read<P>(base,0x5c3fa90))return false;
     for(unsigned i=0;i<cols;i++)
         if(!defs[i] || read<unsigned>(defs[i],0x10)!=i)return false;
-    auto& p=w.slot->packet;
-    p.s={Market,count,cols,0};w.destination=dst;
+    if(w.slot)w.slot->packet.s={Market,count,cols,0};
+    w.destination=dst;
+    w.n=count;w.length[0]=cols;
     for(unsigned i=0;i<count;i++){
         auto state=reinterpret_cast<Resolve>(base+0x735760)(ids+i);
         if(!state || state==read<P>(base,0x5ca9008) || read<unsigned>(state,8)!=ids[i])return false;
-        if(count<=pages)w.slot->state_ids[i]=ids[i];
+        if(w.slot && count<=pages)w.slot->state_ids[i]=ids[i];
         auto x=read<P>(state,0xaf8);
         const auto n=read<unsigned>(state,0xb04);
         if(n>128 || (n && !x) || x==dst)return false;
-        const auto k=std::min(n,cols);
-        if(k)std::memcpy(p.x+i*cols,x,8*k);
-        std::fill(p.x+i*cols+k,p.x+(i+1)*cols,0);
+        if(sum && !fold_state(sum,cols,x,n))return false;
+        if(w.slot){
+            auto& p=w.slot->packet;
+            const auto k=std::min(n,cols);
+            if(k)std::memcpy(p.x+i*cols,x,8*k);
+            std::fill(p.x+i*cols+k,p.x+(i+1)*cols,0);
+        }
     }
     totals[Market].reuse+=U(count)*(cols-1);
     return true;
+}
+
+bool immediate_market(Matrix& w,Registers& r,U epoch){
+    auto& t=totals[Market];
+    if(w.stack){++t.rejected;return false;}
+    w.stack=r.sp;
+    I sum[128]{};
+    const bool ok=market(w,r,sum) && live(epoch);
+    if(ok){
+        std::memcpy(w.destination,sum,w.length[0]*sizeof(I));
+        r.rax=U(w.destination);
+        t.rows+=w.n;t.work+=U(w.n)*w.length[0];++t.cpu;
+    }else ++t.rejected;
+    w.stack=0;
+    return ok;
 }
 
 bool navy(Matrix& w,Registers& r){
@@ -460,17 +549,26 @@ bool matrix(Kind k,Registers& r,bool after,U epoch){
     if(after){
         if(!w.slot || w.stack!=r.sp)return false;
         Slot& s=*w.slot;
+        if(mode==WideVerify)hot::observe_end(s.packet.s.rows);
         if(live(w.epoch)){
             if(deliver(k,w,s.expected,r,false))++t.checked;
             else mismatch(k);
         }else ++epochs;
         w.slot=nullptr;
-        if(live(w.epoch))offer(s,true);
+        if(mode==WideVerify){
+            if(live(w.epoch))hot::sample(k,s.packet.x,s.expected.y,s.packet.s.rows,s.packet.s.cols,w.epoch);
+            s.phase.store(Free);
+        }else if(live(w.epoch))offer(s,true);
         else s.phase.store(Free);
         return false;
     }
     ++t.seen;
     if(w.slot || !live(epoch)){++t.rejected;return false;}
+    // No matrix slot, upload, wakeup, spin or speculative cancellation.
+    if(mode==NoWait){
+        if(k==Market)return immediate_market(w,r,epoch);
+        ++t.rejected;++skipped;return false;
+    }
     if(mode==Gated && !admitted(k,r)){++t.rejected;++skipped;return false;}
     // With only two operands the stats copy is usually more expensive than
     // native SIMD. No packing on the adaptive path.
@@ -479,14 +577,17 @@ bool matrix(Kind k,Registers& r,bool after,U epoch){
     if(!w.slot){++t.rejected;return false;}
     w.epoch=epoch;w.stack=r.sp;
     Slot& s=*w.slot;
-    bool ok=k==Market?market(w,r):k==Navy?navy(w,r):k==Stats?stats(w,r):world(w,r);
+    I shadow[128];
+    if(k==Market && mode==WideVerify)std::fill_n(shadow,128,I{});
+    bool ok=k==Market?market(w,r,mode==WideVerify?shadow:nullptr):
+        k==Navy?navy(w,r):k==Stats?stats(w,r):world(w,r);
     if(!ok || !valid(s.packet) || !live(epoch)){
         w.slot=nullptr;s.phase.store(Free);++t.rejected;
         return false;
     }
     auto shape=s.packet.s;
     t.rows+=shape.rows;t.work+=U(shape.rows)*shape.cols;
-    bool device=!verification() && (fused() || device_worthwhile(shape,mode));
+    bool device=!verification() && (mode==ReadyBatch || fused() || device_worthwhile(shape,mode));
     if(device){
         if(!receive(s,k)){
             device=false;
@@ -497,7 +598,12 @@ bool matrix(Kind k,Registers& r,bool after,U epoch){
         }
     }else{
         cpu(s.packet,scratch[&s-queue],s.expected);
-        if(verification())return false;
+        if(k==Market && mode==WideVerify && std::memcmp(shadow,s.expected.y,shape.cols*sizeof(I)))
+            mismatch(Market);
+        if(verification()){
+            if(mode==WideVerify)hot::observe_begin(shape.rows);
+            return false;
+        }
     }
     const bool apply=live(epoch);
     if(apply){
@@ -525,7 +631,9 @@ void collect_scalar(Kind k, Scalar& w,U epoch){
     std::memcpy(w.sample+in*w.count,w.words,8*in);
     std::memcpy(w.reference+out*w.count,w.result,8*out);
     if(++w.count==scalar_batch){
-        if(auto* q=claim(epoch,true)){
+        if(mode==WideVerify){
+            hot::sample(k,w.sample,w.reference,w.count,0,epoch);
+        }else if(auto* q=claim(epoch,true)){
             q->packet.s={k,scalar_batch,0,0};
             std::memcpy(q->packet.x,w.sample,8*in*w.count);
             std::memcpy(q->expected.y,w.reference,8*out*w.count);
@@ -539,6 +647,7 @@ bool scalar(Kind k,Registers& r,bool after,U epoch){
     auto& w=sample[k-Growth];
     if(after){
         if(!w.stack || w.stack!=r.sp)return false;
+        if(mode==WideVerify)hot::observe_end(1);
         w.stack=0;
         if(!live(w.epoch)){++epochs;w.count=0;return false;}
         bool equal=true;
@@ -559,7 +668,8 @@ bool scalar(Kind k,Registers& r,bool after,U epoch){
     ++t.seen;
     if(w.epoch!=epoch)w.count=0;
     w.epoch=epoch;
-    const bool cache=verification() || mode==Gpu || mode==Fused;
+    const bool cache=verification() || mode==Gpu || mode==Fused || mode==ReadyBatch ||
+                     mode==ReplyCpu || mode==NoWait;
     if(k==Modifier){
         // H is the engine's published lookup result. Never keep a bucket
         // pointer or infer a publication from the node's dirty byte.
@@ -583,8 +693,13 @@ bool scalar(Kind k,Registers& r,bool after,U epoch){
         w.old[0]=read<I>(w.block,56);w.old[1]=read<I>(w.block,64);
     }
     if(w.hit)++t.reuse;
-    if(verification()){w.stack=r.sp;return false;}
-    if(cache && !w.hit)collect_scalar(k,w,epoch);
+    if(verification()){
+        if(mode==WideVerify)hot::observe_begin(1);
+        w.stack=r.sp;return false;
+    }
+    if(mode==ReplyCpu){
+        if(!w.hit)replies[k-Growth].remember(w.words,w.result,k==Modifier?3:10,k==Modifier?1:6,epoch);
+    }else if(cache && !w.hit)collect_scalar(k,w,epoch);
     if(!live(epoch))return false;
     if(k==Modifier)r.rdx=U(w.result[0]);
     else{
@@ -593,7 +708,7 @@ bool scalar(Kind k,Registers& r,bool after,U epoch){
         put(w.block,64,plus(w.old[1],w.result[5]));
         std::memcpy(w.block+16,w.result,32);
     }
-    if(w.hit)++t.gpu;else ++t.cpu;
+    if(w.hit && mode!=ReplyCpu)++t.gpu;else ++t.cpu;
     return true;
 }
 
@@ -643,11 +758,13 @@ extern "C" int v3_up_boundary(unsigned k,Registers* frame,unsigned after) noexce
 bool prepare(B* image,bool selected) noexcept{
     wchar_t option[8]{};
     if(!selected || !GetEnvironmentVariableW(L"V3PERF_UPSTREAM",option,8))return true;
-    if(option[0]<L'1' || option[0]>L'7' || option[1])return false;
+    if(option[0]<L'1' || option[0]>L'9' || option[2])return false;
+    if(option[1] && (option[0]>L'4' || option[1]<L'0' ||
+       option[1]>(option[0]==L'4'?L'8':L'9')))return false;
     LARGE_INTEGER hz{};
     if(!QueryPerformanceFrequency(&hz) || hz.QuadPart<=0)return false;
     frequency=U(hz.QuadPart);
-    mode=Mode(option[0]-L'0');
+    mode=Mode(option[1]?10*(option[0]-L'0')+option[1]-L'0':option[0]-L'0');
     const auto len=GetEnvironmentVariableW(L"V3PERF_UP_MASK",option,8);
     if(!len || len>2)return false;
     for(unsigned i=0;i<len;i++){
@@ -660,8 +777,21 @@ bool prepare(B* image,bool selected) noexcept{
         ordinal=unsigned(option[0]-L'0');
     }
     if(GetEnvironmentVariableW(L"V3PERF_UP_COPY",option,8)){
-        if(option[0]!=L'1' || option[1] || !fused())return false;
+        if(option[0]!=L'1' || option[1] || (!fused() && mode!=WideVerify && mode!=ScoreGpu &&
+           mode!=ReadyBatch && mode!=NoWait && unsigned(mode)<20))return false;
         force_copy=true;
+    }
+    if(unsigned(mode)>=18){
+        base=image;
+        return dual::prepare(image,unsigned(mode),selection,ordinal,force_copy);
+    }
+    if(mode==ReadyBatch && (selection&2))return false;
+    if(mode==NoWait && ((selection&2) || !(selection&49)))return false;
+    if(mode==ReplyCpu && !(selection&48))return false;
+    if(hot_mode()){
+        if((mode==WideVerify && (selection&2)) || (mode!=WideVerify && selection!=63) ||
+           !hot::prepare(image,unsigned(mode),ordinal,force_copy))return false;
+        if(mode!=WideVerify){base=image;return true;}
     }
     for(auto& s:sites)if(std::memcmp(image+s.off,s.bytes,24))return false;
     base=image;
@@ -683,7 +813,9 @@ void start() noexcept{
     std::memcpy(path+n,L".upstream",sizeof(L".upstream"));
     logfile=CreateFileW(path,GENERIC_WRITE,FILE_SHARE_READ,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
     if(logfile==INVALID_HANDLE_VALUE){failure=-7;return;}
-    if(mode==Cpu){online=true;return;}
+    if(unsigned(mode)>=18){dual::start();return;}
+    if(hot_mode()){hot::start();online=true;return;}
+    if(mode==Cpu || mode==ReplyCpu || (mode==NoWait && !(selection&48))){online=true;return;}
     wake=CreateEventW(nullptr,FALSE,FALSE,nullptr);
     if(!wake){failure=-8;return;}
     auto h=CreateThread(nullptr,0,service,nullptr,0,nullptr);
@@ -691,9 +823,14 @@ void start() noexcept{
 }
 void report() noexcept{
     if(logfile==INVALID_HANDLE_VALUE)return;
-    char buf[2048];
+    if(unsigned(mode)>=18){dual::report(logfile);return;}
+    if(hot_mode()){
+        hot::flush();
+        if(hot::error())failure=hot::error();
+    }
+    char buf[4096];
     int n=std::snprintf(buf,sizeof(buf),"mode=%u mask=%u pid=%lu active=%u fail=%d stale=%llu h2d=%llu d2h=%llu",
-        unsigned(mode),selection,GetCurrentProcessId(),unsigned(online.load()),failure.load(),
+        unsigned(mode),selection,GetCurrentProcessId(),unsigned(online.load() && (!hot_mode() || hot::ready())),failure.load(),
         epochs.load(),h2d.load(),d2h.load());
     const char* names[]={"market","navy","stats","world","growth","modifier"};
     for(unsigned i=0;i<Count && n>0 && unsigned(n)<sizeof(buf);i++){
@@ -705,11 +842,18 @@ void report() noexcept{
     if(n<=0 || unsigned(n)>=sizeof(buf)-1)return;
     n+=std::snprintf(buf+n,sizeof(buf)-n," factor_hits=%llu page_hits=%llu waves=%llu grouped=%llu "
         "largest=%llu skipped=%llu tail=%llu mapped=%llu market_ns=%llu navy_ns=%llu stats_ns=%llu world_ns=%llu "
-        "ordinal=%u uses_mapping=%u\n",
+        "ordinal=%u uses_mapping=%u",
         factor_hits.load(),page_hits.load(),waves.load(),grouped.load(),largest.load(),skipped.load(),
         tail_words.load(),mapped_bytes.load(),delay[0].load(),delay[1].load(),delay[2].load(),delay[3].load(),
         ordinal,unsigned(mapped_active.load()));
-    if(n<=0 || unsigned(n)>=sizeof(buf))return;
+    if(hot_mode())hot::profile_report(buf,n,sizeof(buf));
+    if((mode==ReadyBatch || mode==NoWait) && n>0 && unsigned(n)<sizeof(buf)){
+        n+=std::snprintf(buf+n,sizeof(buf)-n,
+            " ready_rows=%llu ready_peak=%llu ready_mixed=%llu ready_large=%llu ready_mask=%llu ready_slots=%u",
+            ready_rows.load(),ready_peak.load(),ready_mixed.load(),ready_large.load(),ready_mask.load(),extras);
+    }
+    if(n<=0 || unsigned(n)>=sizeof(buf)-1)return;
+    buf[n++]='\n';
     DWORD done{};
     if(!WriteFile(logfile,buf,n,&done,nullptr) || done!=unsigned(n))failure=-5;
 }

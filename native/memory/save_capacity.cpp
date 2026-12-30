@@ -1,4 +1,8 @@
 // Experimental 1.15.3 save-buffer growth. No change to data or serialization.
+// GetCurrentThreadStackLimits needs the Windows 8+ SDK declarations.
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0602
+#endif
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>

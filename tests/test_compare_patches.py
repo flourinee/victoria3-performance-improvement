@@ -92,6 +92,9 @@ class PatchPairTest(unittest.TestCase):
             log.write_text(log.read_text().replace(',100,', f',{130+i},', 1))
         def measure(modes, devices=(0, 0, 0, 0), extra=None, order='abba', pair='graph'):
             records = [{'backend': mode, 'device': gpu} for mode, gpu in zip(modes, devices)]
+            if pair == 'ready-nowait':
+                records = [dict(upstream=m, upstream_device=d, upstream_copy=False,
+                                uses_mapping=1, upstream_mask=61) for m, d in zip(modes, devices)]
             if pair in ('ordered', 'ordered-cpu'):
                 records = [{'ordered_batch': mode} for mode in modes]
             records[2].update(extra or {})
@@ -121,6 +124,14 @@ class PatchPairTest(unittest.TestCase):
             measure(modes, devices=(0, 1, 1, 0))
         with self.assertRaises(ValueError):
             measure(modes, extra={'pop_jobs': 1})
+        modes = ['ready', 'nowait', 'nowait', 'ready']
+        self.assertEqual(measure(modes, pair='ready-nowait')['speedup'], 1)
+        for extra in ({'upstream_device': 1}, {'upstream_mask': 49}, {'uses_mapping': 0},
+                      {'ai_schedule': 'region-cpu'}, {'upstream': 'cpu'}):
+            with self.assertRaises(ValueError):
+                measure(modes, pair='ready-nowait', extra=extra)
+        with self.assertRaises(ValueError):
+            measure(modes, pair='ready-nowait', devices=(0, 1, 1, 0))
 
     def test_abba_requires_distinct_same_input_runs(self):
         a2, b2 = self.a.with_name('repeat-main'), self.b.with_name('repeat-test')

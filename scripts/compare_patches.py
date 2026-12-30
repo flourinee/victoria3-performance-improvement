@@ -26,7 +26,63 @@ BACKEND_PAIRS = {
     'serial-auto': ('full-gpu', 'auto-gpu'),
     'ordered': ('eager', 'gpu'),
     'ordered-cpu': ('cpu', 'gpu'),
+    'ready-nowait': ('ready', 'nowait'),
+    'chain-nowait-prefer': ('chain-nowait', 'chain-prefer'),
+    'chain-short-prefer': ('chain-short', 'chain-prefer'),
+    'chain-cpu-auto': ('chain-cpu', 'chain-auto'),
+    'census-local': ('stock-loop', 'census-local'),
+    'census-cpu-gpu': ('census-cpu', 'census-gpu'),
+    'census-stock-gpu': ('stock-loop', 'census-gpu'),
+    'census-stock-copy': ('stock-loop', 'census-gpu'),
+    'census-stock-mask-cpu': ('stock-loop', 'census-mask-cpu'),
+    'census-stock-mask-gpu': ('stock-loop', 'census-mask-gpu'),
+    'census-mask-cpu-gpu': ('census-mask-cpu', 'census-mask-gpu'),
+    'census-dense-mask-gpu': ('census-gpu', 'census-mask-gpu'),
+    'census-dense-mask-cpu': ('census-cpu', 'census-mask-cpu'),
+    'cpu-reply': ('cpu', 'reply-cpu'),
+    'stance': ('region-cpu', 'stance'),
+    'mod-empty': ('stock-loop', 'mod-empty'),
 }
+
+
+def hotspot_pair(name, expected, live):
+    """Return the fixed protocol for a same-DLL upstream comparison."""
+    fields = {'upstream', 'upstream_mask', 'upstream_device', 'upstream_copy', 'uses_mapping'}
+    if name.startswith('census-'):
+        if expected == 'stock-loop':
+            if live:
+                raise ValueError('Control must use unmodified task 121')
+            return ()
+        if set(live) != fields or live['upstream'] != expected or live['upstream_mask'] != 4:
+            raise ValueError('Wrong census order or additional tasks')
+        if live['upstream_copy'] != (name == 'census-stock-copy'):
+            raise ValueError('Separate forced transfer trials from automatic ones')
+        return () if BACKEND_PAIRS[name][0] == 'stock-loop' else (live['upstream_device'],)
+    if name in ('stance', 'mod-empty'):
+        ai = 'region-cpu' if name == 'stance' else None
+        if live.get('ai_schedule') != ai:
+            raise ValueError('Unexpected AI schedule in hotspot comparison')
+        live = {k: v for k, v in live.items() if k != 'ai_schedule'}
+        if expected in ('stock-loop', 'region-cpu'):
+            if live:
+                raise ValueError('Control must not run another backend')
+            return ()
+    if set(live) != fields or live['upstream'] != expected:
+        raise ValueError('Wrong order or additional backend in hotspot comparison')
+    if name in ('stance', 'mod-empty'):
+        if live['upstream_mask'] != 63 or live['upstream_copy'] or live['uses_mapping']:
+            raise ValueError('Unexpected hotspot backend')
+        return ()
+    if name == 'ready-nowait' and not live['upstream_mask'] & 48:
+        raise ValueError('Compare a common asynchronous population workload')
+    if name.startswith('chain-'):
+        if live['upstream_mask'] != 5:
+            raise ValueError('Both numerical chains must be enabled')
+        if name == 'chain-cpu-auto':
+            if live['upstream_copy']:
+                raise ValueError('Automatic route must be free to choose mapped transfers')
+            return live['upstream_mask'], live['upstream_device']
+    return tuple(live[k] for k in ('upstream_mask', 'upstream_device', 'upstream_copy', 'uses_mapping'))
 
 
 def manifest(root, commit):
@@ -52,7 +108,7 @@ def window_times(folder, stats):
     """After measure() has validated cadence, report unrounded monotonic endpoints."""
     first, last = (datetime.fromisoformat(stats[k]) for k in ('start', 'end'))
     times = {}
-    for line in (folder/'ticks.csv').read_text().splitlines():
+    for line in (folder/'ticks.csv').read_text(encoding='utf-8').splitlines():
         if 'Processing Tick:' not in line:
             continue
         date = datetime(*map(int, line.split()[-1].split('.')))
@@ -156,7 +212,14 @@ def series(folders, builds, order="abba", backend_pair=None):
         # match the frozen candidate. Only the live mode is varied.
         inputs, stats, errors = enabled_run(folder, 'candidate' if backend_pair else kind, builds)
         live = stats['backend']
-        if backend_pair:
+        if backend_pair in ('ready-nowait', 'cpu-reply', 'stance', 'mod-empty') or (
+                backend_pair and backend_pair.startswith(('chain-', 'census-'))):
+            kind = BACKEND_PAIRS[backend_pair][int(kind == 'candidate')]
+            protocol = hotspot_pair(backend_pair, kind, live)
+            if pair_device is not None and protocol != pair_device:
+                raise ValueError('Changing mask, device or mapping across arms')
+            pair_device = protocol
+        elif backend_pair:
             if 'upstream' in live or 'ai_schedule' in live:
                 raise ValueError('Additional task paths in isolated comparison')
             kind = BACKEND_PAIRS[backend_pair][int(kind == 'candidate')]
@@ -186,9 +249,12 @@ def series(folders, builds, order="abba", backend_pair=None):
             raise ValueError('Duplicate measurement')
         seen.add(identity)
         if ref is None:
-            ref = (inputs, stats['simulation_sha256'], errors)
+            ref = (inputs, stats['simulation_sha256'], errors, stats['state_sha256'])
         if inputs != ref[0]:
             raise ValueError('Changing inputs in series')
+        if backend_pair and backend_pair.startswith(('chain-', 'census-')) and (
+                stats['state_sha256'] != ref[3] or stats['intervals']['coalesced']):
+            raise ValueError('Different save state or coalesced ticks in a dual-chain series')
         entries.append(dict(kind=kind, stats=stats,
                             same_simulation=stats['simulation_sha256'] == ref[1],
                             added_errors=errors-ref[2], removed_errors=ref[2]-errors))
@@ -222,7 +288,7 @@ def main():
         block = sub.add_parser(order)
         block.add_argument('manifest', type=Path)
         block.add_argument('--backend-pair', choices=BACKEND_PAIRS,
-                           help='Use the same candidate DLL and a fixed pair of market backends.')
+                           help='Use the same candidate DLL and a fixed pair of experiment modes.')
         block.add_argument('runs', type=Path, nargs='+')
     args = parser.parse_args()
     try:

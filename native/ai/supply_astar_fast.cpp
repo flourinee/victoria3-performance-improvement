@@ -10,6 +10,9 @@
 #include "astar_fast.hpp"
 #include "mp_unlock.hpp"
 #include "supply_astar_fast.hpp"
+#ifdef V3_ORDERED_BATCH
+#include "../cuda/hot_study.hpp"
+#endif
 #include "../scheduling/session_reset.hpp"
 
 namespace v3::supply_astar_fast {
@@ -231,7 +234,15 @@ void WINAPI on_16e1e40(void* rcx, void* rdx, void* r8, void* r9) {
 #ifdef V3_PROFILE
         if (capture) wt0 = qpc_ticks(tl_qpf);
 #endif
+#ifdef V3_ORDERED_BATCH
+        v3::hot::Range sample{};
+        if (tl_updateai_depth == 1 && v3::hot::profiling())
+            v3::hot::enter(sample,g_updateai_epoch.load(std::memory_order_acquire),r8);
+#endif
         orig_16e1e40(rcx, rdx, r8, r9);
+#ifdef V3_ORDERED_BATCH
+        if (sample.start) v3::hot::leave(sample);
+#endif
 #ifdef V3_PROFILE
         if (capture) wt1 = qpc_ticks(tl_qpf);
 #endif

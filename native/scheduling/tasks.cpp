@@ -12,6 +12,7 @@
 #endif
 #ifdef V3_ORDERED_BATCH
 #include "../cuda/ordered_runtime.hpp"
+#include "../diag/bench_dxgi.hpp"
 #endif
 #include "features.hpp"
 #ifdef V3_LIVE_MARKET
@@ -405,6 +406,8 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
         failed_module = "prepare_post_study";
 #endif
 #ifdef V3_ORDERED_BATCH
+    if (!failed_module && player && record && !test_dxgi_prepare(image))
+        failed_module = "benchmark_dxgi";
     if (!failed_module && !v3::upstream::prepare(image,player && record))
         failed_module = "prepare_upstream";
     if (!failed_module && !v3::cuda_market::ordered::prepare(image,player && record))

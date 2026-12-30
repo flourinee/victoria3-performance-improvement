@@ -63,12 +63,17 @@ def validate_ordered(mode, traced, cuda_capture, live_market, device, jobs, *stu
 def launch(exe, *, tuned=True, test_args=(), trace=None, visible=False, cuda_capture=False,
            live_market=None, market_device=0, pop_jobs=0, post_study=None, producer_window=None, scope_study=None,
            ordered_batch=None, ordered_depth=0, ordered_streams=3, ordered_pipeline='plain',
-           upstream=None, upstream_mask=63, ai_schedule=None, upstream_copy=False):
+           upstream=None, upstream_mask=63, ai_schedule=None, upstream_copy=False, render_luid=None):
+    if render_luid is not None and (not tuned or not test_args or not trace
+            or not isinstance(render_luid, str) or len(render_luid) != 16
+            or any(c not in '0123456789abcdef' for c in render_luid) or not int(render_luid, 16)):
+        raise ValueError('DXGI selection requires a valid isolated benchmark adapter')
     if ai_schedule is not None and (not tuned or not test_args or not trace or ai_schedule not in action_batch.MODES
                                     or cuda_capture or live_market or pop_jobs or post_study is not None
                                     or producer_window is not None or scope_study is not None):
         raise ValueError('Invalid AI schedule benchmark')
     import upstream_stats
+    upstream_stats.check_options(upstream, ai_schedule, ordered_batch)
     upstream_stats.validate(upstream, upstream_mask, tuned and test_args and trace and
                             not (cuda_capture or live_market or pop_jobs) and
                             all(x is None for x in (post_study, producer_window, scope_study)),
@@ -132,6 +137,8 @@ def launch(exe, *, tuned=True, test_args=(), trace=None, visible=False, cuda_cap
         env['TMP'] = env['TEMP'] = str(LOCAL)
         if tuned and trace:
             env['V3PERF_TEST_TRACE'] = str(trace)
+            if render_luid is not None:
+                env['V3PERF_BENCH_DXGI'] = render_luid
             if ai_schedule:
                 env['V3PERF_ACTION_BATCH'] = str(action_batch.MODES[ai_schedule])
                 if action_batch.MODES[ai_schedule] & action_batch.REGION:

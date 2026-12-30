@@ -32,6 +32,15 @@ foreach ($source in 'buffer', 'hook', 'trampoline', 'hde\hde64') {
     if ($LASTEXITCODE -ne 0) { throw "MinHook compilation failed: $source" }
 }
 $traceFlags = @()
+Build-Target native/scheduling/dual_test.cpp -o .local/dual_test.exe
+Build-Target native/scheduling/incremental_test.cpp -o .local/incremental_test.exe
+& .local\incremental_test.exe
+if ($LASTEXITCODE) { throw 'Incremental scheduling checks failed' }
+Build-Target native/scheduling/census_test.cpp -o .local/census_test.exe
+& .local\census_test.exe
+if ($LASTEXITCODE) { throw 'Population census checks failed' }
+& .local\dual_test.exe
+if ($LASTEXITCODE) { throw 'Dual chain CPU checks failed' }
 $traceSource = @()
 $postFlags = @()
 if ($ScopeStudy) {
@@ -80,7 +89,13 @@ if ($OrderedBatch) {
     & .\scripts\build_market_ptx.cmd ordered
     if ($LASTEXITCODE) { throw 'Ordered PTX build failed' }
     $ptx = Get-Content .local/live_basis.ptx -Raw
-    if ($ptx -notmatch '\.entry score_orders\(' -or $ptx.Contains(')v3ptx"')) { throw 'Unexpected PTX' }
+    if ($ptx -notmatch '\.entry score_orders\(' -or $ptx -notmatch '\.entry dual_columns\(' -or
+        $ptx -notmatch '\.entry census_columns\(' -or $ptx -notmatch '\.entry census_sparse\(' -or
+        $ptx -notmatch '\.entry census_resident\(' -or
+        $ptx -notmatch '\.entry state_needs\(' -or
+        $ptx -notmatch '\.entry persistent_needs\(' -or $ptx -notmatch '\.entry phase_service\(' -or
+        $ptx -notmatch '\.entry resident_patch\(' -or $ptx -notmatch '\.entry resident_main\(' -or
+        $ptx -notmatch '\.entry resident_score\(' -or $ptx.Contains(')v3ptx"')) { throw 'Unexpected PTX' }
     ('static constexpr char market_ptx[]=R"v3ptx('+$ptx+')v3ptx";') |
         Set-Content .local/live_ptx.inc -Encoding ascii
     Build-Target -I.local -isystem "$env:CUDA_PATH/include" -I "$mh\include" -c native/cuda/ordered_runtime.cpp -o .local/ordered_runtime.o
@@ -89,12 +104,31 @@ if ($OrderedBatch) {
     & .local\ordered_cache_test.exe
     if ($LASTEXITCODE) { throw 'Ordered cache checks failed' }
     Build-Target native/cuda/upstream_test.cpp -o .local/upstream_test.exe
+    Build-Target native/cuda/hot_batch_test.cpp -o .local/hot_batch_test.exe
+    & .local\hot_batch_test.exe
+    if ($LASTEXITCODE) { throw 'Hotspot arithmetic checks failed' }
+    Build-Target -I.local -isystem "$env:CUDA_PATH/include" -DV3_DRIVER_TEST native/cuda/hot_batch_test.cpp -o .local/hot_driver_test.exe
     & .local\upstream_test.exe
     if ($LASTEXITCODE) { throw 'Upstream arithmetic checks failed' }
     Build-Target -I.local -isystem "$env:CUDA_PATH/include" -DV3_DRIVER_TEST native/cuda/upstream_test.cpp -o .local/upstream_driver_test.exe
     Build-Target -I.local -isystem "$env:CUDA_PATH/include" native/cuda/upstream_cost.cpp -o .local/upstream_cost.exe
     Build-Target -I.local -isystem "$env:CUDA_PATH/include" -I "$mh\include" -c native/cuda/upstream_runtime.cpp -o .local/upstream_runtime.o
-    $liveFlags = @('-DV3_ORDERED_BATCH', '.local/ordered_runtime.o', '.local/upstream_runtime.o','native/cuda/upstream_bridge.S')
+    Build-Target -I.local -isystem "$env:CUDA_PATH/include" -I "$mh\include" -c native/cuda/hot_study.cpp -o .local/hot_study.o
+    Build-Target -I.local -isystem "$env:CUDA_PATH/include" -I "$mh\include" -c native/scheduling/dual_runtime.cpp -o .local/dual_runtime.o
+    Build-Target -I.local -isystem "$env:CUDA_PATH/include" -DV3_DRIVER_TEST native/scheduling/dual_test.cpp -o .local/dual_driver_test.exe
+    $liveFlags = @('-DV3_ORDERED_BATCH', '.local/ordered_runtime.o', '.local/upstream_runtime.o','.local/hot_study.o','native/cuda/upstream_bridge.S')
+    $liveFlags += @('.local/dual_runtime.o','native/scheduling/dual_bridge.S')
+    Build-Target -I.local -isystem "$env:CUDA_PATH/include" -DV3_DRIVER_TEST native/scheduling/census_test.cpp -o .local/census_driver_test.exe
+    Build-Target -I.local -isystem "$env:CUDA_PATH/include" -I "$mh\include" -c native/scheduling/census_runtime.cpp -o .local/census_runtime.o
+    $liveFlags += @('.local/census_runtime.o')
+    Build-Target -I.local -isystem "$env:CUDA_PATH/include" -I "$mh\include" -c native/scheduling/resident_runtime.cpp -o .local/resident_runtime.o
+    Build-Target -I.local -isystem "$env:CUDA_PATH/include" -DV3_DRIVER_TEST native/scheduling/resident_test.cpp -o .local/resident_driver_test.exe
+    Build-Target -I.local -isystem "$env:CUDA_PATH/include" -I "$mh\include" -c native/scheduling/need_runtime.cpp -o .local/need_runtime.o
+    Build-Target -I.local -isystem "$env:CUDA_PATH/include" -I "$mh\include" -c native/scheduling/phase_runtime.cpp -o .local/phase_runtime.o
+    Build-Target -I.local -isystem "$env:CUDA_PATH/include" -DV3_DRIVER_TEST native/scheduling/phase_test.cpp -o .local/phase_driver_test.exe
+    $liveFlags += @('.local/phase_runtime.o','-DV3_PHASE_ACTIONS')
+    Build-Target -I.local -isystem "$env:CUDA_PATH/include" -DV3_DRIVER_TEST native/scheduling/need_test.cpp -o .local/need_driver_test.exe
+    $liveFlags += @('.local/resident_runtime.o','.local/need_runtime.o','native/diag/bench_dxgi.S')
 }
 if ($LiveMarket) {
     if ($TaskTiming -or $QueueRanges -or $QueueRuns) { throw "Build LiveMarket in isolation" }
@@ -220,6 +254,15 @@ Build-Target native/population/migration_commit_test.cpp @traceFlags -o .local/m
 Build-Target native/economy/state_trades_fast_test.cpp @traceFlags -o .local/state_trades_fast_test.exe
 Build-Target native/economy/employment_candidates_test.cpp -o .local/employment_candidates_test.exe
 Build-Target native/cuda/pop_jobs_test.cpp -o .local/pop_jobs_test.exe
+Build-Target native/scheduling/resident_test.cpp -o .local/resident_test.exe
+Build-Target native/scheduling/need_test.cpp -o .local/need_test.exe
+Build-Target native/scheduling/phase_test.cpp -o .local/phase_test.exe
+& .local\phase_test.exe
+if ($LASTEXITCODE) { throw 'Phase aggregation tests failed' }
+& .local\need_test.exe
+if ($LASTEXITCODE) { throw 'State demand tests failed' }
+& .local\resident_test.exe
+if ($LASTEXITCODE) { throw 'Resident numeric column checks failed' }
 & .local\pop_jobs_test.exe
 if ($LASTEXITCODE) { throw 'Population math failed' }
 Build-Target native/cuda/live_basis_test.cpp @traceFlags -o .local/live_basis_cpu_test.exe

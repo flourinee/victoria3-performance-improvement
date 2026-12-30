@@ -43,7 +43,7 @@ def job_deltas(points, mode, mask):
 def bounds(folder, meta):
     start, end = (dt.datetime.fromisoformat(meta[k]) for k in ('start', 'end'))
     selected = {}
-    for line in (folder/'ticks.csv').read_text().splitlines():
+    for line in (folder/'ticks.csv').read_text(encoding='utf-8').splitlines():
         if 'Processing Tick:' in line:
             date = dt.datetime(*map(int, line.split()[-1].split('.')))
             if date in (start, end):

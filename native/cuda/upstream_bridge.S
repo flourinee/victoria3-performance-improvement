@@ -80,3 +80,26 @@ bridge up_stats_end,2,1
 bridge up_world_end,3,1
 bridge up_growth_end,4,1
 bridge up_factor_end,5,1
+
+# 0x167cffb: the original code loads the range from RSI, then sets flags
+# at 0x167d00d. No volatile operands are live into the membership loop.
+.globl v3_stance_range
+.seh_proc v3_stance_range
+v3_stance_range:
+    subq $48,%rsp
+    .seh_stackalloc 48
+    .seh_endprologue
+    movq %rsi,%rcx
+    movq %rdi,%rdx
+    leaq 32(%rsp),%r8
+    call v3_stance_pick
+    testl %eax,%eax
+    jz 2f
+    movq 32(%rsp),%r14
+    movq 40(%rsp),%r13
+    addq $48,%rsp
+    jmp *v3_stance_resume(%rip)
+2:
+    addq $48,%rsp
+    jmp *v3_stance_original(%rip)
+.seh_endproc

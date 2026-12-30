@@ -201,7 +201,7 @@ def measure(folder, start=START, days=DAYS):
         raise ValueError('另一 V3 实例与本轮重叠')
     ticks = []
     speed = None
-    for line in (folder / 'ticks.csv').read_text().splitlines():
+    for line in (folder / 'ticks.csv').read_text(encoding='utf-8').splitlines():
         if 'Changing game speed to:' in line:
             speed = int(line.split()[-1])
         if 'Processing Tick:' in line:
@@ -280,8 +280,8 @@ def collect(game, folder, history, *, timeout=360, monitor=False):
         tick_ms = ctypes.windll.kernel32.GetTickCount64
         tick_ms.restype = ctypes.c_uint64
         (folder/'clock_ms.txt').write_text(str(tick_ms()))
-    with (vram.Monitor(folder, game.pid, began) if monitor else nullcontext(),
-          (folder / 'ticks.csv').open('w') as ticks,
+    with (vram.Monitor(folder, game.pid, began, engines=monitor == 'adapter') if monitor else nullcontext(),
+          (folder / 'ticks.csv').open('w', encoding='utf-8') as ticks,
           (folder / 'data.csv').open('w') as data):
         while game.poll() is None:
             now = time.perf_counter() - began
@@ -409,7 +409,15 @@ def replay(profile, navy_copy=False, *, vulkan=False, late=False, war=None, year
            live_market=None, market_device=0, vram_stats=False, min_free_vram_mib=6144,
            pop_jobs=0, post_study=None, producer_window=None, scope_study=None, ordered_batch=None,
            ordered_depth=0, ordered_streams=3, ordered_pipeline='plain', upstream=None, upstream_mask=63,
-           ai_schedule=None, upstream_copy=False):
+           ai_schedule=None, upstream_copy=False, verify_adapter=False, render_on_cuda=False):
+    if render_on_cuda:
+        if profile != 'tuned':
+            raise ValueError('DXGI selection requires a tuned OrderedBatch test')
+        verify_adapter = True
+    if verify_adapter:
+        if vulkan or save is None:
+            raise ValueError('Adapter verification requires a DX11 custom run')
+        vram_stats = True
     if ai_schedule is not None and (profile != 'tuned' or save is None or ai_schedule not in action_batch.MODES
                                     or cuda_capture or live_market or pop_jobs or post_study is not None
                                     or producer_window is not None or scope_study is not None):
@@ -418,6 +426,7 @@ def replay(profile, navy_copy=False, *, vulkan=False, late=False, war=None, year
                             not (cuda_capture or live_market or pop_jobs) and
                             all(x is None for x in (post_study, producer_window, scope_study)),
                             market_device, upstream_copy)
+    upstream_stats.check_options(upstream, ai_schedule, ordered_batch)
     if upstream is not None:
         vram_stats = True
     validate_ordered(ordered_batch, profile == 'tuned' and save is not None, cuda_capture, live_market,
@@ -488,10 +497,13 @@ def replay(profile, navy_copy=False, *, vulkan=False, late=False, war=None, year
         meta.update(live_market=live_market, market_device=market_device, pop_jobs=pop_jobs)
     if live_market or vram_stats:
         meta.update(vram_stats=True, min_free_vram_mib=min_free_vram_mib)
+    if render_on_cuda:
+        meta['render_on_cuda'] = True
     meta.update(files_verified=install, profile=profile, visible=visible,
                 settings_sha256=digest(folder / 'pdx_settings.json'))
     with exclusive_run():
-        return run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing)
+        return run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing,
+                        market_device if verify_adapter else None)
 
 
 def prepare_fixture(folder, preparing, navy_copy, late, war, year):
@@ -627,7 +639,8 @@ def study_evidence(snapshot, pid, meta):
     return rows[0]
 
 
-def run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing):
+def run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing, adapter=None):
+    verify_adapter = adapter is not None
     until = meta['until']
     args = ['-userdir=' + folder.as_posix(), '-debug_mode', '-handsoff', '-run_until=' + until,
             '-loadsave=input', '-no_notifications', '-no_crash_reporter', '-only_log_asserts',
@@ -649,13 +662,18 @@ def run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing):
         if meta['files_verified'] != verify_install(exe, tuned=tuned):
             raise RuntimeError('准备期间安装文件有变动')
         if meta.get('vram_stats'):
-            meta['vram_free_before_mib'] = vram.preflight(meta['min_free_vram_mib'])
+            if verify_adapter:
+                meta['adapter_check'] = vram.selected_board(adapter, meta['min_free_vram_mib'])
+                meta['vram_free_before_mib'] = [x['free'] for x in meta['adapter_check']['inventory']]
+            else:
+                meta['vram_free_before_mib'] = vram.preflight(meta['min_free_vram_mib'])
             meta['adapters'] = vram.adapters()
         game = launch(exe, tuned=tuned, test_args=args, trace=folder / 'engine.csv',
                       visible=meta['visible'], cuda_capture=meta.get('cuda_capture', False),
                       live_market=meta.get('live_market'),
                       market_device=meta.get('upstream_device', meta.get('market_device', 0)),
                       upstream_copy=meta.get('upstream_copy', False),
+                      render_luid=meta['adapter_check']['luid'] if meta.get('render_on_cuda') else None,
                       pop_jobs=meta.get('pop_jobs', 0), post_study=meta.get('post_study'),
                       producer_window=meta.get('producer_window'), scope_study=meta.get('scope_study'),
                       ordered_batch=meta.get('ordered_batch'), ordered_depth=meta.get('ordered_depth', 0),
@@ -681,7 +699,7 @@ def run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing):
                 collect(game, folder, history, timeout=5400)
             elif meta.get('custom_save') or meta['year'] == 1878:
                 if meta.get('vram_stats'):
-                    collect(game, folder, history, timeout=900, monitor=True)
+                    collect(game, folder, history, timeout=900, monitor='adapter' if verify_adapter else True)
                 else:
                     collect(game, folder, history, timeout=900)
             elif meta['year'] == 1920:
@@ -719,6 +737,13 @@ def run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing):
             meta['ordered_window'] = ordered_window(folder, meta)
         if 'upstream' in meta:
             meta['upstream_metrics'] = upstream_stats.evidence(folder, meta)
+        if verify_adapter:
+            check = meta['adapter_check']
+            check['render_luid'] = vram.render_luid(folder, *live_stats.bounds(folder, meta), check['dxgi'])
+            gpu_id = meta.get('upstream_metrics', {}).get('luid')
+            if (check['render_luid'] != check['luid'] or
+                    (gpu_id and int(gpu_id, 16) and gpu_id != check['luid'])):
+                raise ValueError('Rendering and selected CUDA board differ')
         if 'ai_schedule' in meta:
             if action_batch.MODES[meta['ai_schedule']] & action_batch.REGION:
                 action_batch.check_scripts(exe, content)
@@ -793,8 +818,12 @@ if __name__ == '__main__':
     parser.add_argument('--pop-jobs', type=int, choices=range(8), default=0,
                         help='仅 full-gpu/full-verify，按位相加。1 职业资格，2 迁移份额，4 政治运动支持度')
     parser.add_argument('--vram-stats', action='store_true', help='记录本进程各适配器的独立与共享显存')
+    parser.add_argument('--verify-adapter', action='store_true',
+                        help='DX11 自选档，按 PCI 地址预检选定设备，复核进程 3D 引擎和 CUDA LUID')
+    parser.add_argument('--render-on-cuda', action='store_true',
+                        help='仅 OrderedBatch 隔离测试。DX11 选择与 --market-device 相同的适配器并核验')
     parser.add_argument('--min-free-vram-mib', type=int, default=6144,
-                        help='显存或市场实验启动前每张 NVIDIA 卡所需的最少空闲 MiB，默认 6144')
+                        help='启动前最少空闲 MiB，默认 6144。核验适配器时只检查所选卡，否则检查所有 NVIDIA 卡')
     parser.add_argument('--cuda-capture', action='store_true', help='仅诊断版单机，记录市场数值供 CUDA 离线核对')
     parser.add_argument('--game-dir', type=Path, help='游戏根目录、binaries 目录或 victoria3.exe')
     parser.add_argument('--visible', action='store_true', help='显示自动基准游戏窗口，两组须使用相同选项')

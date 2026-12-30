@@ -4,9 +4,10 @@ import datetime as dt
 from pathlib import Path
 import re
 import struct
+import zipfile
 
 
-_HEADER = re.compile(rb'SAV01(00|03)[0-9a-fA-F]{8}([0-9a-fA-F]{8})\r?\n')
+_HEADER = re.compile(rb'SAV01(00|03|05)[0-9a-fA-F]{8}([0-9a-fA-F]{8})\r?\n')
 _DATE_TOKEN = struct.pack('<HHH', 0x3245, 0x0001, 0x000c)
 _EPOCH = dt.datetime(1, 1, 1)  # Use a non-leap year for all month/day arithmetic.
 
@@ -30,15 +31,29 @@ def read_date(path: Path) -> dt.datetime:
     with path.open('rb') as source:
         header = _HEADER.fullmatch(source.readline(26))
         if not header:
-            raise ValueError('无法识别存档头，支持 SAV0100 文本和 SAV0103 二进制')
+            raise ValueError('无法识别存档头，支持 SAV0100、SAV0103 和 SAV0105')
         size = int(header[2], 16)
-        if not 0 < size <= 8 * 1024 * 1024:
-            raise ValueError('存档元数据长度异常')
-        meta = source.read(size)
+        if header[1] == b'05':
+            if size or source.read(4) != b'PK\x03\x04':
+                raise ValueError('SAV0105 需要独立的压缩元数据')
+            try:
+                with zipfile.ZipFile(source) as archive:
+                    if archive.namelist().count('meta')!=1 or archive.namelist().count('gamestate')!=1:
+                        raise ValueError('存档缺少唯一的 meta 或 gamestate')
+                    size=archive.getinfo('meta').file_size
+                    if not 0 < size <= 8 * 1024 * 1024:
+                        raise ValueError('存档元数据长度异常')
+                    meta=archive.read('meta')
+            except (zipfile.BadZipFile, RuntimeError) as exc:
+                raise ValueError('无法读取 SAV0105 元数据') from exc
+        else:
+            if not 0 < size <= 8 * 1024 * 1024:
+                raise ValueError('存档元数据长度异常')
+            meta = source.read(size)
     if len(meta) != size:
         raise ValueError('存档元数据不完整')
 
-    if header[1] == b'03':
+    if header[1] in (b'03', b'05'):
         if meta.count(_DATE_TOKEN) != 1:
             raise ValueError('二进制存档日期缺失或重复')
         offset = meta.index(_DATE_TOKEN) + len(_DATE_TOKEN)

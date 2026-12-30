@@ -14,6 +14,14 @@
 
 </div>
 
+## Experimental GPU branch
+
+`experiment/combined-gpu` adds opt-in, single-player experiments for Windows x64 version 1.15.3. CUDA and rendering share one WDDM adapter. The branch reuses goods dependencies across wealth levels, gathers population data by state and updates resident GPU columns by changed row ranges.
+
+In one 120-day modded scenario on a Tesla T10, the median paired speed change was **+0.17% versus the same CPU algorithm** and **+1.65% versus the default CPU path in the same build**. The GPU won two of four pairs in each comparison. All 12 runs differed from the unpatched checkpoint and error counts. These are diagnostic timings. A stable speedup remains unverified. Use isolated test copies only.
+
+[Per-run results and limitations (Chinese)](docs/RESULTS.md#变化行与同算法-cpu-对照) · [Reproduction (Chinese)](docs/BENCHMARKING.md#cpu-与-gpu-的同算法对照和短报告)
+
 > **Experimental branch**　Includes optional in-game CUDA market computation, CPU controls, per-process VRAM sampling and construction indexes. GPU results require an experimental build and an explicitly selected benchmark mode. Default gameplay remains unchanged. Historical results below belong to upstream. See [live tests](docs/BENCHMARKING.md#实机-cuda-市场计算) and [results](docs/RESULTS.md#实机-cuda-与显存对照) in Chinese.
 
 V3 Performance uses MinHook to optimize thread scheduling, rendering at Speed 5 and simulation work at runtime. It targets late-game slowdowns, especially weekly construction updates in large modded campaigns.

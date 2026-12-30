@@ -5,6 +5,7 @@ from pathlib import Path
 import struct
 import tempfile
 import unittest
+import zipfile
 
 from benchmark_save import custom_window, read_date
 
@@ -31,6 +32,23 @@ class SaveDateTest(unittest.TestCase):
         hours = ((1908 + 5000) * 365 + 59) * 24 + 18
         self.assertEqual(self.save('03', prefix + TOKEN + struct.pack('<i', hours) + b'\x04\x00'),
                          dt.datetime(1908, 3, 1, 18))
+
+    def test_compressed_manual_meta(self):
+        field = TOKEN + struct.pack('<i', (1936 + 5000) * 365 * 24)
+        for meta in (field, None, field + field, b'', field[:-1]):
+            with self.path.open('wb') as stream:
+                stream.write(b'SAV0105abcdef1200000000\n')
+                with zipfile.ZipFile(stream, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
+                    archive.writestr('gamestate', field + field)
+                    if meta is not None:
+                        archive.writestr('meta', meta)
+            if meta == field:
+                self.assertEqual(read_date(self.path), dt.datetime(1936, 1, 1))
+            else:
+                with self.assertRaises(ValueError):
+                    read_date(self.path)
+        with self.assertRaises(ValueError):
+            self.save('05', field)
 
     def test_text_header(self):
         meta = b'meta_data={\n\tgame_date=1908.2.28\n\treal_date=126.1.1\n}\n'

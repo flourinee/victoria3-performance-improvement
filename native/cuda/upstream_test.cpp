@@ -65,6 +65,16 @@ int main(){
     (void)gpu_out;
 #endif
     static_assert(sizeof(Shape)==16);
+    {
+        I totals[]={INT64_MAX,30,70};
+        I state[]={1,-5,8,100};
+        auto bytes=reinterpret_cast<const unsigned char*>(state);
+        assert(fold_state(totals,3,nullptr,0) && fold_state(totals,3,bytes,2));
+        assert(totals[0]==INT64_MIN && totals[1]==25 && totals[2]==70);
+        assert(fold_state(totals,3,bytes,4) && totals[1]==20 && totals[2]==78);
+        assert(!fold_state(totals,129,bytes,1) && !fold_state(totals,3,nullptr,1));
+        assert(!fold_state(totals,3,bytes,129) && totals[2]==78);
+    }
     p.s={Market,0,1,0};assert(!valid(p));
     p.s={Stats,max_words,2,0};assert(!valid(p));
     p.s={Navy,256,256,256};assert(!valid(p));
@@ -86,6 +96,10 @@ int main(){
     assert(!replies.read(p.x,&v,3,1,2));
     ++p.x[2];
     assert(!replies.read(p.x,&v,3,1,1));
+    replies.remember(p.x,&v,3,1,9);
+    I copy{};
+    assert(replies.read(p.x,&copy,3,1,9) && copy==v);
+    assert(!replies.read(p.x,&copy,3,1,1));
     // Force conflicting keys in the same submission and then change order.
     while(Factors::bucket(F,p.x[2])!=Factors::bucket(F,42))++p.x[2];
     check();

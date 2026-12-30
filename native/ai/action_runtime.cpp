@@ -1,10 +1,20 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include "action_runtime.hpp"
+#ifdef V3_PHASE_ACTIONS
+#include "../scheduling/phase_runtime.hpp"
+#endif
 #include <windows.h>
 #include "action_batch.hpp"
 #include "region_batch.hpp"
 #include "../scheduling/features.hpp"
+#ifdef V3_CPU_TRIALS
+#include "../cpu_trials/options.hpp"
+extern "C" {
+void cpu_possible_call();
+void* cpu_possible_next{};
+}
+#endif
 #include "../scheduling/session_reset.hpp"
 #include <MinHook.h>
 #include <cstdio>
@@ -254,12 +264,28 @@ Decision reject_region(P country,P region,unsigned kind) noexcept {
     const unsigned row=current.index[id];
     if (row>=current.size || current.objects[row]!=country ||
         current.handles[row]!=handle) return Decision::native;
-    const unsigned j=current.lookup.find(reinterpret_cast<std::uintptr_t>(region));
+    const auto key=reinterpret_cast<std::uintptr_t>(region);
+#ifdef V3_CPU_TRIALS
+    // An unchanged snapshot permits reuse across consecutive objective
+    // kinds for the same region. Never cache the objective decision.
+    struct Last {Ticks ticket;std::uintptr_t key;unsigned index;};
+    static thread_local Last last{};
+    if(last.ticket!=ticket || last.key!=key)
+        last={ticket,key,current.lookup.find(key)};
+    const unsigned j=last.index;
+#else
+    const unsigned j=current.lookup.find(key);
+#endif
     return decide(kind,0,j,current.data.rank[row],masks);
 }
 
+#ifdef V3_CPU_TRIALS
+extern "C" Byte WINAPI cpu_possible(P objective,P country,P region,P stance) {
+    if (!inside ||
+#else
 Byte WINAPI on_possible(P objective,P country,P region,P stance) {
     if (!inside || __builtin_return_address(0)!=image+0x167d072 ||
+#endif
         !objective || !country || !region || !stance || !safe())
         return possible(objective,country,region,stance);
     ++considered;
@@ -315,11 +341,22 @@ bool prepare() noexcept {
         std::memcmp(image+0x184daf0,"\x48\x89\x5c\x24\x10\x48\x89\x74\x24\x18\x48\x89\x4c\x24\x08\x55\x57\x41\x54\x41\x56\x41\x57\x48",24) ||
         std::memcmp(image+0x167c8d0,"\x48\x8d\x95\x80\x11\x00\x00\x48\x8b\x0b\xe8\x11\x70\xf6\xff\x48\x83\xc3\x08\x48\x3b\xdf\x75\xe8",24) ||
         std::memcmp(image+0x167c900,"\x48\x8d\x95\x80\x11\x00\x00\x48\x8b\x0f\xe8\x41\x71\xf6\xff\x48\x83\xc7\x08\x48\x3b\xfe\x75\xe8",24)) return false;
+#ifdef V3_CPU_TRIALS
+    possible=reinterpret_cast<Eligibility>(image+0x184d530);
+    cpu_possible_next=image+0x167d072;
+    void* displaced{};
+    if(MH_CreateHook(image+0x167d06d,reinterpret_cast<void*>(cpu_possible_call),&displaced)!=MH_OK)
+        return false;
+#endif
     return hook(0x165cfa0,on_post,post) && hook(0x167d160,on_sync,sync_items) &&
         hook(0x167c340,on_begin,begin_actions) &&
         hook(0x15e38f0,on_pending<&pending_a>,pending_a) &&
         hook(0x15e3a50,on_pending<&pending_b>,pending_b) &&
-        hook(0x184daf0,on_effect,apply_effect) && hook(0x184d530,on_possible,possible);
+        hook(0x184daf0,on_effect,apply_effect)
+#ifndef V3_CPU_TRIALS
+        && hook(0x184d530,on_possible,possible)
+#endif
+        ;
 }
 
 std::size_t summary(char* buf,std::size_t cap) noexcept {
@@ -352,7 +389,12 @@ const Slot* find(const Byte* data,unsigned count,const Byte* owner) noexcept {
                 s.submit(key);
                 LARGE_INTEGER from{},to{};
                 QueryPerformanceCounter(&from);
-                cpu_table(key.input,s.table);
+#ifdef V3_PHASE_ACTIONS
+                static_assert(sizeof(key.input)==sizeof(v3::phase::Periods) &&
+                              sizeof(s.table)==v3::phase::phases*sizeof(v3::phase::Masks));
+                if(!v3::phase::action(unsigned(&s-slots),&key.input,&s.table))
+#endif
+                    cpu_table(key.input,s.table);
                 QueryPerformanceCounter(&to);
                 if (!s.finish(true)) { error=-3; return nullptr; }
                 ++batches;

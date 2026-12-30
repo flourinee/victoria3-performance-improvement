@@ -19,10 +19,21 @@ constexpr unsigned max_words=32768, max_out=1024, scalar_batch=128;
 constexpr unsigned max_targets=256, max_candidates=256;
 constexpr unsigned pages=2048, stride=128;
 enum Kind:unsigned { Market, Navy, Stats, World, Growth, Modifier, Count };
-enum Mode:unsigned { Off, Verify, Cpu, Gpu, Adaptive, FusedVerify, Fused, Gated };
+enum Mode:unsigned { Off, Verify, Cpu, Gpu, Adaptive, FusedVerify, Fused, Gated,
+                     WideVerify, HotProfile, StanceIndex, ScoreCpu, ScoreGpu, ModProfile, ModEmpty,
+                     ReadyBatch, ReplyCpu, NoWait };
 UP_HD inline I plus(I a,I b){return I(U(a)+U(b));}
 UP_HD inline I minus(I a,I b){return I(U(a)-U(b));}
 UP_HD inline I scale(I a){return I(U(a)*U(F));}
+
+// The consumer has no independent work between the hook and its first read.
+// Keep the sum private until every member is known to be valid.
+inline bool fold_state(I* sum,unsigned columns,const unsigned char* row,unsigned width){
+    if(!sum || !columns || columns>128 || width>128 || (width && !row))return false;
+    const unsigned n=width<columns?width:columns;
+    for(unsigned j=0;j<n;j++)sum[j]=plus(sum[j],market_delta_fast::load_pod<I>(row+8*j));
+    return true;
+}
 
 struct GrowthInput {I p0,p1,a0,a1,b0,b1,t,c,u,v;};
 struct Change {I x0,x1,y0,y1,da,db;};

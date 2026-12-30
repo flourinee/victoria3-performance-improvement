@@ -104,6 +104,301 @@ python -B scripts/benchmark.py tuned @fixture --upstream adaptive --upstream-mas
 
 `engine.csv.upstream` 按进程累计采样，`run.json` 中的 `upstream_metrics` 保存最后一条。每项依次为进入、原生核对、拒绝或未采集、CPU 写回、GPU 写回、设备核对批次、差异、行数、行列乘积、复用、超时。核对档不计入速度比较。比较脚本需要相同的 `--vram-stats` 条件。若 `overlap.txt` 出现、时间点合并、模拟或检查点不符、错误多重集有变化，则该轮不作为提速证据。
 
+### 作者主线与五项纯 CPU 对照
+
+[准备脚本](../scripts/cpu_suite.py)固定 `NoFires/main` 的 `cfef1359c6fa78662150a8bee0addb010c4887fe`。在本地已有该提交的前提下，从 Git 对象创建两份独立源码树，不切换工作分支。author 保留该版本，candidate 仅额外编译[纯 CPU 分项](../native/cpu_trials/trials.cpp)和 AI 动作收集器，其他生产模块与调度设置沿用作者实现。复用的定点函数是普通 C++ 头文件，不编译 PTX，也不链接 CUDA。
+
+需准备干净的隔离游戏副本、同一份无 Mod 存档和只读设置目录。以下命令在工作树根目录执行，首次运行时 `.local/cpu-suite` 必须为空或不存在。两份构建完全结束且入口自测通过后再计时。不要在游戏计时期间运行同名的入口测试宿主。
+
+```powershell
+python -B scripts/cpu_suite.py
+$suite = (Resolve-Path .local/cpu-suite).Path
+foreach ($name in 'author','candidate') {
+    Push-Location (Join-Path $suite $name)
+    try {
+        ./build.ps1
+        python -B -m unittest discover -s tests -p bootstrap.py
+        if ($LASTEXITCODE) { throw '入口自测失败' }
+    } finally { Pop-Location }
+}
+python -B .local/cpu-suite/author/scripts/benchmark.py base --game-dir $root --user-dir $user --save $save
+if ($LASTEXITCODE) { throw '无补丁参考失败' }
+$ref = (Get-ChildItem .local/cpu-suite/author/.local -Directory -Filter 'base_*' |
+    Sort-Object Name | Select-Object -Last 1).FullName
+Copy-Item -LiteralPath .local/cpu-suite/author/.local/custom-cache -Destination .local/cpu-suite/candidate/.local -Recurse
+$opts = @{GameDir=$root; Save=$save; UserDir=$user; Reference=$ref}
+./scripts/cpu_matrix.ps1 @opts -Masks 31 -Audit
+./scripts/cpu_matrix.ps1 @opts -Masks 31
+./scripts/cpu_matrix.ps1 @opts -Masks 0,1,2,4,8,16,16,8,4,2,1,0,16,8,4,2,1,0,0,1,2,4,8,16
+```
+
+0 运行未经修改的作者包。其余按位相加，1 为动作周期表与地区目标预筛选，2 为修正节点的空来源调用，4 为人口统计资格循环，8 为增长定点尾段，16 为消费修正乘法。31 旁路与 31 实写预检都不计入筛选。脚本按包切换安装，退出时卸载本轮文件。仅使用标准入口和独立的空白安装位置。除任务 DLL 外的五个文件都必须相同。
+
+[复算器](../scripts/cpu_report.py)使用完整精度的起止时间和逐项运行回执。传入 `python -B scripts/cpu_report.py <无补丁参考目录> <按时间排列的24个正式目录>`。核对每个启动的状态、安装摘要、模拟、存档、错误多重集、线程、实际渲染设备和 481 个计时点，不接受旁路、重复采样或无实际命中的运行。各分项共享四轮主线数据，不能把它们当作完全独立的重复实验。
+
+四对倍率中位数大于 1 即列入暂定正收益组，方向、胜率和 10% 目标单独报告。将这些位按或合并，以 0、按位逐个移除的候选、完整组构成新列表，去重后用 `cpu_report.order` 生成镜像顺序。用新进程完成全组复测，调用复算器时加 `--arms <新列表，逗号分隔>`。移除对照的倍率是缺少该项的时间除以完整组时间，大于 1 才表示保留它有利。已通过的慢轮也必须计入。
+
+本次正收益位只有 1，复测使用 `-Masks 0,1,1,0,1,0,0,1`，复算用 `--arms 0,1`。另外一组将五项强制合开，使用 `-Masks 0,31,31,0,31,0,0,31` 和 `--arms 0,31`。若要直接比较另四项叠加到 AI 上的增量，使用 `-Masks 1,31,31,1,31,1,1,31` 和 `--arms 1,31`。各自仅传入该组的目录。运行证据与存档只保留在本地，原始记录不得提交到仓库。
+
+如果同时有其他程序运行，可将 `-MonitorLoad` 用于整组重测。启动前按 3 秒区间观察系统 CPU，低于或等于 20% 时开始，最多等 90 秒。计时期间每 250 毫秒采集系统累计 CPU，按同一时钟与游戏进程累计 CPU 时间对齐。游戏外占用估算为总忙碌时间扣除游戏 CPU 时间，再除以所有逻辑处理器的总时间。仅记录整体计数，不采集其他程序名称。启动前低负载无法保证计时期间持续空闲，应同时查看每轮的负载记录。重测组与原组应分别复算，不拼接样本。
+
+覆盖五个开关的附加移除实验使用 `--arms 0,30,29,27,23,15,31`，分别对应主线、去掉 AI、去掉修正节点、去掉人口统计、去掉增长、去掉消费修正、五项全开。用镜像次序启动 28 个进程。若在两局之间暂停去完成其他整组复测，按原先次序恢复，只传入该组的目录，记录中断及可能的负载变化。复算器中 `leave_one_out` 按删减版时间除以全开时间，反映保留该项的收益。`removal` 按全开时间除以删减版时间，反映移除收益。两者逐对计算后取中位数，不对已汇总的中位数求倒数。
+
+**AI、人口统计与增长。** 掩码 `13 = 1 + 4 + 8` 同时关闭修正节点和消费修正。复现时可将上方无补丁参考命令和参考目录中的 `author` 都换为 `candidate`，跳过缓存复制。此时游戏仍未安装补丁。准备好 `$opts` 后，先做原生旁路核对，再启动正式计时。
+
+```powershell
+./scripts/cpu_matrix.ps1 @opts -Masks 13 -MonitorLoad -Audit
+./scripts/cpu_matrix.ps1 @opts -Masks 0,1,13,13,1,0,13,1,0,0,1,13 -MonitorLoad
+```
+
+排除旁路后，将 12 个正式目录按时间顺序传给复算器并加 `--arms 0,1,13`，得到两种配置相对作者主线的倍率。再保持顺序只取掩码 1 和 13 的八个目录，以 `--arms 1,13` 复算人口统计与增长相对单开 AI 的合计增量。这两项一起变化，无法据此拆分各自贡献。
+
+### 人口、市场和投资的显存常驻对照
+
+使用独立的 Windows 1.15.3 游戏副本、无 Mod 的 1836 年存档和 DX11。在游戏退出时用 `./build.ps1 -OrderedBatch -AiSchedule` 构建，执行 `python -B -m unittest tests.bootstrap tests.test_resident` 并运行 `./.local/resident_driver_test.exe 0`。用 `compare_patches.py pin` 固定对照和候选的六个安装文件，若工作树含未提交改动，另记实测任务 DLL 的摘要。正式速度比较的所有组只安装这一种候选包。
+
+`--market-device 0 --render-on-cuda` 是显式的单机测试选项，在自选档的 tuned 进程内选择与 CUDA 序号对应的 DXGI 适配器，自动开启 `--verify-adapter`。启动前用 `nvidia-smi --query-gpu=index,pci.bus_id,driver_model.current,pcie.link.gen.current,pcie.link.width.current --format=csv` 确认实际链路，在游戏负载下重复核对。序号可能重排，应按 PCI 地址匹配。选卡仅在带 `-OrderedBatch` 的追踪会话中生效，退出不改变系统或玩家设置。无补丁参考可使用系统选定的渲染卡，需单独核对设备，仅作正确性参考。
+
+在下列示例中将变量设置为隔离游戏根目录、输入存档和只读设置目录。先用 `base` 在没有安装补丁的副本上建立独立参考，确保模拟与存档检查都已成功。部署测试包后运行下列独立进程。
+
+```powershell
+$opts = @('--game-dir', $root, '--save', $save, '--user-dir', $user, '--market-device', 0, '--render-on-cuda')
+python -B scripts/benchmark.py tuned @opts --upstream resident-check --upstream-mask 5
+python -B scripts/benchmark.py tuned @opts --upstream resident-full --upstream-mask 5
+```
+
+先检查 `resident-check`，各消费点必须有原生对照结果，误差为零后再运行其他模式。`resident-full` 强制重新上传本轮全部观察到的数值并重算相关结果，用于核对增量策略，不参与下面的速度配对。两条数值链使用掩码 5，常驻模式始终使用显存和显式复制，不需要 `--upstream-copy`。
+
+| 组 | 在 `python -B scripts/benchmark.py tuned @opts` 后追加 | 用途 |
+|---|---|---|
+| S | 无 | 同包默认路径 |
+| C | `--upstream resident-cpu --upstream-mask 5` | 同算法 CPU，保留镜像、索引和消费校验 |
+| G | `--upstream resident-gpu --upstream-mask 5` | 独立测量常驻 CUDA |
+| A | `--ai-schedule region-cpu` | 仅 CPU 动作周期表和地区筛选 |
+| X | `--upstream resident-gpu --upstream-mask 5 --ai-schedule region-cpu` | 两条数值链与 CPU AI 同开 |
+
+按 `S C G A X X A G C S` 和 `X A G C S S C G A X` 运行两组镜像顺序。任取两种模式，按原顺序抽出八轮即得到 ABBA、BAAB。每轮都要保留通过质量检查的慢样本。运行 `python -B scripts/resident_compare.py <清单> <无补丁目录> <20个按时间排序的目录>`。复算器核对进程、启动时钟、构建、设置、输入、设备、工作线程、有效 DLC、检查点、错误增减和计时点。SG 是常驻路径相对默认的收益，CG 对比同算法 CPU，AX 只看 AI 优化基础上加 CUDA 的增量。各组共享测量，不能相乘。
+
+在 `upstream_metrics` 中，`words_seen` 是主机读到的候选数值字数，`patches` 是变化字数，`upload` 另含地址、作业和包头。`download` 只含实际返回的数值。`batches` 为设备批数，`launches` 包括更新、生产、消费三个阶段，空阶段不发射。`blend_jobs` 为投资预计算项数，`ai_reused` 只计直接读旧市场列的预计算项，均不能当作实用次数。最终看 `need/market/statistics/investment` 各自的 `checked`、`used`、`fallback`。同一结果可在不同决策中多次使用。计时窗取完整的 120 游戏日，工作量在窗内完整采样之间差分。退出并卸载的操作同下方双链实验。
+
+### 多州异步提交与任务级发布
+
+**增量旁路。** 使用 `-OrderedBatch` 版本，在同一隔离游戏副本运行无补丁参考和 `--upstream phase-check --upstream-mask 5 --market-device 0 --render-on-cuda`。不加 AI 选项。显卡校验合并同一进程的 `debug.log` 和按编号轮转的调试日志，要求唯一适配器名称与进程实际运行的 3D 引擎 LUID 一致。用以下命令复核，不输出加速倍率。
+
+```powershell
+python -B scripts/phase_stats.py <无补丁参考目录> <分页旁路目录>
+```
+
+- `captured_rows` 与 `captured_terms` 是实际成功构造的州内人口行和展开项。与原生返回值一致的州次数用 `validated`，采集失败单独列 `uncaptured`。设备入队的 `state_rows` 不能视为实际优化写回。首次增长发生前的拒收也需另报。
+- `row_pairs` 是同州相邻有效快照中可按完整句柄匹配的行。位置、规模、权重的变化可以重叠。按相同输入免算的理论贡献数为 `kept_terms`。若实际选择整州重建，`rebuilt_terms` 也包含这些贡献。不能将理论可复用量视为实际节省量。
+- `ww21`、`ww22`、`ww121`、`ww122` 为控制线程从开工至实际汇合结束的纳秒累计，包含旁路、核验与等待，不包括未进入该区间的外部依赖。生产、采集、增量参考和原人口循环的分片耗时存在并发或包含关系，不得求和为整局时间。报告按完整采样间隔估计这四个区间占比，仅用于筛查。
+- `missed_writes` 比较上轮已经收集的规模对与登记后当前值。零遗漏不证明所有生产路径已覆盖。若检查点、错误多重集或实际加载内容不符，脚本返回 1。记录不完整返回 2。
+
+**Mod 适用范围。** 普通启动不启用这套实验，游戏脚本没有可直接提交 GPU 作业的接口。带 Mod 的单机自选档可先单独检查 `--upstream phase-check --upstream-mask 5`，省略 `--ai-schedule`。这只覆盖数值链和投资加权。含 `region-cpu` 或 `region-check-cpu` 的组合要求 `enabledMods` 为空并核对原版脚本，纯界面 Mod 也会被这一检查拒绝。当前五组复算器仅接受无 Mod 记录。测试具体播放集时，先固定加载顺序与内容摘要，两次无补丁回放确认可重复，再逐项核对旁路、实写和停用回读。若 Mod 改动需求定义、州或人口规模、AI 触发器或读取时点，须另核对容量、实际命中和首读边界。仅通过参数检查不能证明兼容。
+
+使用同一 1.15.3 隔离副本、无 Mod 输入、DX11 和 `-OrderedBatch -AiSchedule` 测试包。按上面的同卡方法指定 CUDA 0 与 `--render-on-cuda`，对照进程也使用同一渲染卡。无补丁参考使用 `base --vram-stats` 和相同的游戏副本、存档与设置目录。参考仅读取正确性。
+
+```powershell
+python -B -m unittest tests.bootstrap tests.test_phase_stats tests.test_upstream tests.test_resident tests.test_need_stats
+./.local/phase_driver_test.exe 0
+python -B -c "from pathlib import Path; import json,sys; sys.path.insert(0,'scripts'); import compare_patches as p; print(json.dumps(dict(candidate=p.manifest(Path('dist'),sys.argv[1]))))" (git rev-parse HEAD) |
+    Set-Content -Encoding UTF8 .local/phases-final.json
+```
+
+离线设备测试包含 2,048 个州、32,768 行人口、重复成员、变更刷新、国家前缀、AI 双周期表和命令槽复用。市场分派前将主机端的州输出置零，市场与投资结果仍须和 CPU 一致。这个检查区分了引用设备页和误用主机回传值。
+
+部署到隔离目录后，每轮用 `python -B scripts/benchmark.py tuned @opts` 独立启动，按下表追加参数。先做 V 和 W。对照无补丁参考核验输入、线程数、DLC、适配器、错误多重集、检查点和模拟摘要。V 使用 `compare.inspect_run`，不能作为性能证据。V 和 W 均不参加正式计时。
+
+| 标记 | 追加参数 | 计算范围 |
+|---|---|---|
+| V | `--upstream phase-check --upstream-mask 5 --ai-schedule region-check-cpu` | GPU、CPU 及原生旁路 |
+| W | 同 F | 实写预检 |
+| S | 无 | 同包默认 |
+| A | `--ai-schedule region-cpu` | 仅 CPU 动作表与地区筛选 |
+| H | `--upstream phase-cpu --upstream-mask 5 --ai-schedule region-cpu` | 同算法 CPU 任务链与 CPU AI |
+| B | `--upstream phase-gpu --upstream-mask 5` | GPU 任务链，含投资加权，不启用动作表或地区筛选 |
+| F | `--upstream phase-gpu --upstream-mask 5 --ai-schedule region-cpu` | GPU 任务链，附加 GPU 生成的动作表和 CPU 地区筛选 |
+
+正式组依次运行 `S A H B F F B H A S` 和 `F B H A S S A H B F`。用 `python -B scripts/resident_compare.py --phases .local/phases-final.json <无补丁参考> <按时间排序的20个正式目录>` 复算。只比较相同构建。SB 估计不加动作表和地区筛选的任务链效果，AF 在已有 AI 组合上测新增效果，HF 在保留任务组织与 AI 的情况下比较计算设备。SF 包含 AI 与其他改动，不单独归给 GPU。
+
+**验收。** `early` 记录对受监测未发布向量的提前访问，`missing_join` 检查真实回调和汇合位置，`stale`、`mismatch`、`timeouts` 任一非零均拒绝。四个任务都须真实到达汇合位置，生产、实写、人口、投资及国家累计均须有对应覆盖。用于速度的状态变更和市场变更数量须在完整采样点一致。AI 动作表只在首次见到新布局时建立，`session_tables` 统计含预热的进程记录，不能用窗口内新建表的次数推算 AI 命中量。使用 `action_counters` 检查实际查表和地区应用次数。
+
+### 任务 21 整州需求
+
+复用上节的 `-OrderedBatch -AiSchedule` 包和同卡参数 `$opts`，不启用 AI 实验。无补丁参考使用相同输入、DX11 和 `base --vram-stats`。正式测速仅装一套包，在部署前固定六个文件。运行时使用 `--market-device 0 --render-on-cuda`，同时确认负载时的 PCIe 链路。完整对照基于同一组原生任务，未同时开启常驻人口、市场或投资选项。
+
+```powershell
+python -B -m unittest tests.bootstrap tests.test_need_stats tests.test_upstream
+./.local/need_driver_test.exe 0 0
+./.local/need_driver_test.exe 0 1
+python -B -c "from pathlib import Path; import json,sys; sys.path.insert(0,'scripts'); import compare_patches as p; print(json.dumps(dict(candidate=p.manifest(Path('dist'),sys.argv[1]))))" (git rev-parse HEAD) |
+    Set-Content -Encoding UTF8 .local/needs-build.json
+```
+
+两个离线用例分别请求映射和显式复制。部署到隔离游戏副本后，先运行 `python -B scripts/benchmark.py tuned @opts --upstream needs-check --upstream-mask 1`。每个州先对照 CPU 与设备的全部输出，再让原生循环写回，退出该州时核对原版最终向量。用 `compare.inspect_run` 将旁路与无补丁参考逐项核对，旁路不参与测速。数值差异、缺少真实计算、跨会话结果和不完整回执均不得用来报告提速。
+
+正式顺序为 `S N P P N S`、`P N S S N P`。每轮以单独进程执行 `python -B scripts/benchmark.py tuned @opts`。S 不加参数。N 加 `--upstream needs-cpu --upstream-mask 1`，P 加 `--upstream needs-gpu --upstream-mask 1`。默认允许映射，无法映射时驱动改用拷贝。若选用 `--upstream-copy`，在旁路及所有 P 轮保持一致。复算命令为 `python -B scripts/resident_compare.py --needs .local/needs-build.json <无补丁参考> <按时间排列的12个正式目录>`。SN、SP 分别以 S 为基准，NP 衡量同算法下 P 相对 N 的增量。
+
+在 `upstream_metrics` 中，`calls` 是到达已核实数值区间的州数，`checked` 与 `applied` 区分核对和实写。`rows` 是人口行数，`items` 是同州复用权重范围后打包的项数，`terms` 是逐人口展开后的逐项乘法数。每次发射有 1,536 字节描述区，每行 40 字节，每个权重项 16 字节。无超时的设备回执必须满足 `download = columns × 8`。映射模式的字节数是逻辑缓冲长度。单独统计 `combined`（包含多州的发射数）、`peak_states`、`peak_rows` 和 `peak_terms`，三个峰值可能来自不同发射。参见[实测与适用范围](RESULTS.md#任务-21-整州需求乘法与归约)。
+
+#### 连续运行的任务 21 线程束
+
+使用上面的同包清单生成方法，清单另存为 `.local/persist-build.json`。设备必须能映射锁页内存。先执行 `./.local/need_driver_test.exe 0 0`，确认实际输出 `mapped=1`，并且出现同一线程束连续回复和内核轮换测试的通过记录。离线测试覆盖 16 个通道、同一通道上重复提交和在交接时尚未处理的请求。再以 `--upstream persistent-check --upstream-mask 1` 做独立原生旁路，核对每次退出州回调时的完整向量。此模式不接受强制复制。
+
+正式顺序为 `S N P R R P N S` 和 `R P N S S N P R`。S、N、P 沿用上节的同包默认、CPU 和映射合批 GPU，R 选择 `--upstream persistent-gpu --upstream-mask 1`。保持 GPU、渲染、存档和六个安装文件不变。用 `python -B scripts/resident_compare.py --persistent .local/persist-build.json <无补丁参考> <16个按时间排序的正式目录>` 复算。PR 比较合批与连续服务，NR 比较相同算法的 CPU 和连续服务，SR 比较默认和连续服务。此处 R 同时改变了设备服务与写回位置，不能单独归因。
+
+- `posted` 是发出的请求数，`repeated` 只统计同一线程束在同一次内核执行中处理第二个及以后请求的有效回执。`peak_serial` 是截至采样末的进程峰值。`ready_at_return` 是原生函数清理结束、调用线程首次检查时已到达的结果数，不能用旁路的这一比率推断实际采用模式。
+- `flight_ns` 包括主机拷贝、清理与首次读取之后的等待，`wait_ns` 仅为清理后的等待，两个累计量有重叠。多个分片可以并行等待。`service_ns` 在连续模式中包括空闲轮询和内核交接，不能拿它当作有效计算时间。计数 `late_cpu` 单列越过清理后用安全副本补算的次数。
+- 评估功耗时用相同采样周期覆盖所有配置。按 PCI 地址通过 NVML 取整卡功耗、温度和设备利用率，以 `data.csv` 中落入计时段的首末主机时间戳截取。每轮独立求均值，再对四轮等权平均。忙碌率包含空闲轮询及渲染，不能解释成计算单元占用率。测量不替代交互帧时间和真实家用显卡复测。
+
+### 写入变更驱动的常驻计算
+
+沿用上节的标准实验包、CUDA 0 同卡选项和 `$opts`。无补丁参考须使用 `benchmark.py base --vram-stats` 并指定同样的游戏副本、输入存档和设置目录。正式轮次的选卡选项会自动开启显存采样，若参考缺少采样，整组复算会拒绝比较。先运行 `python -B -m unittest tests.bootstrap tests.test_resident tests.test_upstream` 和 `./.local/resident_driver_test.exe 0`。后者用相同上传包逐项比较 CPU 与显卡输出，覆盖位图重复登记、并发写入、跨字边界、单次 131,072 行和常驻页复用。
+
+在部署前保存这一套包的六个文件摘要。以下命令从仓库根目录运行，提交号用于定位源码基点，未提交改动下须另记实测任务 DLL 摘要。
+
+```powershell
+python -B -c "from pathlib import Path; import json,sys; sys.path.insert(0,'scripts'); import compare_patches as p; print(json.dumps(dict(candidate=p.manifest(Path('dist'),sys.argv[1]))))" (git rev-parse HEAD) |
+    Set-Content -Encoding UTF8 .local/change-build.json
+```
+
+在干净的隔离副本部署该包。先运行 `python -B scripts/benchmark.py tuned @opts --upstream change-check --upstream-mask 5` 核对人口消费、统计、市场和投资四个读点。旁路使用原生结果，读取 `compare.inspect_run` 逐项对照无补丁参考的输入、检查点、模拟摘要、错误多重集和设备，禁止用它计算加速比。
+
+正式轮次顺序为 `S G D J J D G S`、`J D G S S G D J`。每轮以新进程执行 `python -B scripts/benchmark.py tuned @opts`。S 不加选项，G、D、J 均加 `--upstream-mask 5` 和 `--upstream`，后者分别选择 `resident-gpu`、`change-cpu`、`change-gpu`。本组不打开额外的 AI 动作表或地区筛选。使用 `python -B scripts/resident_compare.py --changes .local/change-build.json <无补丁目录> <按时间排列的16个正式目录>` 复算。GJ 检查重构相对旧常驻 GPU 的增量，DJ 检查设备相对同算法 CPU 的增量，SJ 检查整局收益。
+
+| 计数 | 含义 |
+|---|---|
+| `intents / merged` | 已登记人口可写请求和登记时已有待处理位的次数。一个登记可能没有净变化。 |
+| `repairs / seeds` | 首读核验不符而重新登记的人口行数，以及完整构表次数。首次构表可发生在预热时。 |
+| `delta_rows / delta_jobs / delta_batches` | 扫到的待处理槽、确有变化的作业、非空人口增量包。每包上传 `32 + 16 × N + 16 × ceil(N / 4)` 字节，回传 `16 × N` 字节。CPU 对照不产生设备流量。 |
+| `state_marks / state_rows / state_skip` | 州写入登记、去重后的州槽和免于构包时比较的需求列单元数。 |
+| `deferred / blocked / peak_wait_ns` | 分片首次读取次数、首次读取时结果尚未发布的次数、截至采样末端的进程等待峰值。多个分片可同时等待，不将等待总和计入整局墙钟。 |
+| `publish_ns` | 设备或主机计算完成后更新主机镜像的耗时，未包含原生消费点复核和写回。 |
+
+### 任务 121 整批人口统计
+
+沿用下方双链的隔离目录、构建和同卡参数。关闭其他实验开关，掩码固定为 4。每轮启动新进程，用同一份 120 日无补丁参考检查模拟和存档摘要、错误增减和时点合并。先运行 `census-check`，核验正常后才运行实写对照。
+
+```powershell
+./.local/census_driver_test.exe $card
+./.local/census_driver_test.exe $card copy
+python -B scripts/benchmark.py tuned @opts --upstream census-check --upstream-mask 4
+python -B scripts/benchmark.py tuned @opts
+python -B scripts/benchmark.py tuned @opts --upstream census-local --upstream-mask 4
+python -B scripts/benchmark.py tuned @opts --upstream census-cpu --upstream-mask 4
+python -B scripts/benchmark.py tuned @opts --upstream census-gpu --upstream-mask 4
+python -B scripts/benchmark.py tuned @opts --upstream census-gpu --upstream-mask 4 --upstream-copy
+```
+
+无开关为同包默认路径。`census-local` 只在资格循环复用阈值，不组装全表。`census-cpu` 使用与 GPU 一样的整表输入并在 CPU 生成前缀。`census-gpu` 使用 CUDA 服务线程并复核实际传输方式。原有 `chain-prefer --upstream-mask 4` 还替换任务 122 和更多细粒度加法，适合对照调度规模，不能当作相同算法的设备对照。
+
+[统计脚本](../scripts/census_stats.py)按进程与 QPC 对应的共同窗口读取回执。检查 `packs`、`rows`、`waves` 和 `wide`，其中 `wide` 只计实际人口行严格大于 4,096 的 CUDA 发射。`process_peak_state` 与 `process_peak_rows` 是进程峰值。`seen` 为到达五项加法区间的人口行，`checked` 是原生旁路核对通过的行，`prefix` 是实际发布的前缀行。`classified` 为比较的资格列数，`selected` 是选中的列数，`rounded` 是其中复用了整批取整的列数。旁路所有数值只作验证，CPU 整表使用量不计 GPU。`vectors` 是循环入口经过次数，原生回边也经过此处，不能直接比较旁路和替换模式的入口次数。`waits` 为等待共享结果的分片数。
+
+用 `compare_patches.py` 的 `--backend-pair census-local` 比较同包默认与本地阈值复用，`--backend-pair census-cpu-gpu` 比较同输入 CPU 与自动选择传输的 GPU。`census-stock-gpu` 和 `census-stock-copy` 分别比较同包默认与 GPU 自动传输、强制复制。保持同一构建、存档、画质和适配器。
+
+### 替代品求和的独立 CPU 实验
+
+仅限 `-OrderedBatch` 的隔离自选档。两个选项均要求 `--upstream-mask 1`，不得同时启用 AI、投资批次和强制拷贝。普通启动不加载这些额外挂钩。
+
+```powershell
+python -B scripts/benchmark.py tuned @opts --upstream weight-check --upstream-mask 1
+python -B scripts/benchmark.py tuned @opts --upstream weight-cpu --upstream-mask 1
+```
+
+先用 `weight-check` 在非空列表入口计算，在实际循环出口复核累计与末位置，单独验收后再用 `weight-cpu` 测替换。按 `queries` 记录等级内实际管理器解析次数，`edges` 是接纳的原始替代品项，`visited` 是新算法实际检查的项，`present` 为实际命中存在位的项。`attempts` 必须等于 `checked + applied + fallback`。并行生产组的累计纳秒不能当作墙钟，旁路时长不作为速度对照。
+
+### 动态显存页和权重生产的核对
+
+构建 `-OrderedBatch` 后先运行 `./.local/census_driver_test.exe 0` 和 `./.local/census_driver_test.exe 0 copy`。两种传输方式都必须通过动态州目录、超过原容量的行和资格分量、超过 64 种类型、单列修改、重排、缩放、换档和有符号边界测试。主机掩码用同算法 CPU 作为参照。GPU 数值仍要与真实原生读点逐项比较。
+
+- **人口统计。** 沿用下方 `census-mask-check`。主机侧保留每州独立的动态行段，显存分配和回传方式见[动态常驻路径](GPU_DATA_FLOW.md#资格筛选与分片协作)。`checked / seen` 为旁路前缀覆盖率，正式替换另看 `prefix / seen`。`rounded / (rounded + repair)` 仅衡量实际有资格且取整非零的分量。手工核对时同时检查预热期和计时窗，不能将整局峰值或累计超时混入窗口差分。
+- **增量通信。** 从新回执读取 `sent_states`（实际作业数）、`patched`（更新的原始字数）、`reused`（显存复用的输入字数）、`retained`（主机保留的结果字数）。`saved_in` 和 `saved_out` 只计无损打包节省的 64 位字数。上行字节为 `40 × sent_states + 8 × (patched − saved_in)`，下行为 `8 × (4 × rows + values − retained − saved_out)`。映射模式只报告逻辑长度。整批不变时 `cached` 增加，不产生发射。`device_peak` 只包含州常驻页，不含收发区、驱动、渲染和主机内存。
+- **权重生产。** 同环境另跑 `phase-check`，掩码 5，不叠加 AI 筛选。`w_groups`、`w_levels` 计真实组调用和等级调用。`w_source_terms`、`w_alternatives` 计定义项与替代品结构访问。`w_repeat_terms`、`w_repeat_edges` 是同一次组生产中定义与表长重复的部分，`w_untracked` 非零时不可视作完整。两级耗时 `w_group_ns`、`w_level_ns` 存在包含关系且分片并发。`w_table_hits`、`w_table_misses` 和 `w_copied` 则属于后续人口采集，不能当作生产者已省的工作。
+
+### CPU 与 GPU 的同算法对照和短报告
+
+同一个 `-OrderedBatch` 构建使用三组。A 是同包默认 CPU，B 是 `census-mask-cpu`，C 是强制普通拷贝的 `census-mask-gpu`。B、C 的掩码为 4，三组均开启同卡渲染核验。先在单独的进程运行 `census-mask-check`。固定相同输入、脚本和挂载内容，按 `ABCCBA CBAABC` 执行，每次独立启动并预热，计时 120 游戏日。只比较同算法的两组也可预先指定 `BCCB CBBC`。禁止从失败的十二轮里挑选八轮。
+
+```powershell
+python -B scripts/census_pairs.py --brief <无补丁目录> <按时间顺序的运行目录...>
+```
+
+脚本逐个复核进程记录和设备回执。加 `--brief` 只输出六行摘要，省略该参数可获取每轮用时、逐对倍率和异常轮次的 JSON。分组后以相邻 CPU 用时除以 GPU 用时，保留四对倍率、两种次序的中位数及胜出次数。实际发布比例取 `prefix / seen`，超时接管保留在分母。状态或错误差异时输出 `timing_only` 并返回 1，只能描述这些进程的耗时。测量缺失、次序错误、条件不匹配或重复运行时返回 2。合格报告也只代表单场景筛查。
+
+**新回执。** `read_rows` 是采集到的行数，`spans` 是非空人口段数，`type_hits` 是段内命中上一次类型定义的次数。`delta_words` 为采集时记录的变化字数，`patched` 还计入合并间隙、密集发送和重新播种。一个 `run_count` 区间占用一个 64 位描述符。每个已发送州的作业头为 72 字节。上行按 `72 × sent_states + 8 × (patched + run_count − saved_in)` 结算。下行继续按有效结果字数扣除留用字和压缩量。旧的 40 字节布局按原协议独立校验。`suffix_rows` 统计从最早变化的位置到州末尾的行数，`qual_changed` 只计发生变化的资格输入位置。
+
+**跨等级依赖。** `weight-cpu` 另作 CPU 侧优化，不能并入这组三臂对照。新版 `shared` 记录通过索引命中的原始项数，`visited` 是实际重新解析的项数，`edges − shared − visited` 是空集合直接排除的部分。命中索引不代表跳过读取当前值。
+
+### 任务 121 压缩资格列的三组对照
+
+沿用同一实验构建和上方的 `$opts`。先独立运行下列旁路，和无补丁参考核对模拟、存档和错误集合。资格位、前缀或向量结果有差异时停止实写。无 CUDA 工具链的离线构建会编译 CPU 差分测试，实机对照使用同一份 `-OrderedBatch` 包。
+
+```powershell
+python -B scripts/benchmark.py tuned @opts --upstream census-mask-check --upstream-mask 4
+```
+
+共用一组基线可以同时比较 CPU、GPU 和二者的增量。按下表配置，依次执行 `A B C C B A` 和 `C B A A B C`，每轮独立进程并保持输入、设置、构建、适配器相同。任取两种模式，按原顺序选出其八轮就是 ABBA 和 BAAB。三个比较共享样本，不能视为三次独立重复。
+
+| 组 | 在 `python -B scripts/benchmark.py tuned @opts` 后追加 | 计算范围 |
+|---|---|---|
+| A | 无 | 同包默认任务 |
+| B | `--upstream census-mask-cpu --upstream-mask 4` | 多个游戏分片构表，各自在 CPU 生成前缀与保留分量 |
+| C | `--upstream census-mask-gpu --upstream-mask 4` | 相同的构表与消费校验，最后一个工作组触发一次 CUDA 发射 |
+
+将 `compare_patches.py pin` 的清单与所有运行目录仅保存在本地，候选清单必须覆盖本组使用的六个安装文件。用 `python -B scripts/census_compare.py <清单> <无补丁参考目录> <按时间排序的12个运行目录>` 复算。脚本检查时钟顺序、重复测量、适配器、工作线程、画质、DLC、输入、模拟、错误和合并采样点。还可用 `compare_patches.py` 的 `census-stock-mask-cpu`、`census-stock-mask-gpu` 和 `census-mask-cpu-gpu` 分别复算每一组四轮。原始整表对照可用 `census-dense-mask-cpu`、`census-dense-mask-gpu`。普通复制通过 `--upstream-copy` 单列，不混入自动传输的配对。
+
+压缩模式额外记录以下计数。
+
+- `candidates = trimmed + zero + values`。依次为完整候选分量、按类型或历史掩码去掉的分量、其余候选中必然取整为零的分量和真正打包的分量。历史缺失不会改变当轮资格。CPU 补算和超时轮必须保留。
+- `selected` 包含取整为零的命中列。`rounded` 只统计实际使用的整批非零结果，`repair` 是当前需要、但整批未覆盖或源值已经改变的非零结果。不要用旧整表版本中包含零值的 `rounded` 作为压缩后的分母。
+- `helpers` 为各批成功领取任务的分片数之和，`parallel` 为至少两个分片参与的批数。`directory_ns` 已包含在 `pack_ns` 内。CPU 版的 `pack_ns` 还包含分片内的前缀与取整。GPU 版的 `driver_ns` 单列，等待时间在工作线程间重叠。
+- `dense_in`、`dense_out` 是按本轮同一批人口重算的旧版布局字节数。`bytes_in`、`bytes_out` 为实际发射的逻辑收发范围。映射时不把它们换算为实测总线带宽。
+
+### 人口需求市场与国家统计双链
+
+Windows x64 1.15.3，单人自选档，保留 DX11、原分辨率和 WDDM。实验包使用 `compute_75`，CPU 参照的离线测试不需要 CUDA。使用独立游戏副本，先跑无补丁参考，再部署。不要在普通玩家安装上执行。下面的 `$root` 是隔离游戏根目录，`$user` 只提供设置和播放集，`$save` 是原始 .v3 的只读来源，`$floor` 是预先固定的空闲显存门槛（MiB）。
+
+```powershell
+./build.ps1 -OrderedBatch -AiSchedule
+python -B -m unittest tests.bootstrap tests.test_dual
+$card = 0
+./.local/dual_driver_test.exe $card
+./.local/dual_driver_test.exe $card copy
+$opts = @('--game-dir', $root, '--user-dir', $user, '--save', $save,
+          '--market-device', $card, '--verify-adapter', '--min-free-vram-mib', $floor)
+python -B scripts/benchmark.py base @opts
+./deploy.ps1 -GameDir (Join-Path $root 'binaries')
+python -B scripts/benchmark.py tuned @opts --upstream chain-trace --upstream-mask 5
+python -B scripts/benchmark.py tuned @opts --upstream chain-cpu --upstream-mask 5
+python -B scripts/benchmark.py tuned @opts --upstream chain-check --upstream-mask 5
+python -B scripts/benchmark.py tuned @opts --upstream chain-prefer --upstream-mask 1
+python -B scripts/benchmark.py tuned @opts --upstream chain-prefer --upstream-mask 4
+python -B scripts/benchmark.py tuned @opts --upstream chain-prefer --upstream-mask 5
+```
+
+每次用新进程。逐轮核对原版参考的模拟、存档和错误集合，异常时停止实写。显卡序号按本机设定。先在同档同画质建立渲染峰值，再把预检的 `$floor` 固定为覆盖渲染、计算和波动余量的 MiB 数。6,144 MiB 是旧实验的预检参数，标称 6 GB 显卡不能直接照搬。指定 `--verify-adapter` 后，按 PCI 地址匹配 CUDA 与 NVIDIA 工具，预检选中卡并记录其他卡占用。采集游戏进程的 3D 引擎时间，按实际 DX11 选择的型号匹配 DXGI 设备，再与 CUDA LUID 核对。多个同名设备同时活动或采样缺失时拒绝该轮。仅观察显存增长不足以证明同卡。
+
+| 模式 | 用途 |
+|---|---|
+| `chain-trace`、`chain-check` | 前者只对照 CPU 与原生出口，后者增加 CUDA 核对。都不替换游戏结果，不可测速 |
+| `chain-cpu` | 采用同列布局 CPU 结果。无 CUDA 任务提交 |
+| `chain-nowait`、`chain-short`、`chain-prefer` | 分别立即检查、预算 50 微秒、预算 2 毫秒。预算是拒收迟到结果的条件，线程恢复时可能已超过预算 |
+| `chain-auto` | 按线程、任务、工作量档和会话代维护历史。先采集 8 个 CPU 样本，失败后每 1,024 次尝试一次探测。拥塞、不可用或不划算时执行本地路径，探测结果不算设备采用 |
+
+掩码 1 为 21→22，4 为 121→122，5 为两链同开。不要同时开启其他上游、投资或 AI 实验。GPU 模式可加 `--upstream-copy` 单独验证复制。记录 `uses_mapping` 的实际值。结束后退出游戏，把本次隔离目录生成的日志移至本地测试目录，执行 `./deploy.ps1 -GameDir (Join-Path $root 'binaries') -Uninstall`，核对安装恢复后再换构建。
+
+**读数。** `run.json` 的 `upstream_metrics` 由 [dual_stats.py](../scripts/dual_stats.py) 从同进程、计时窗内的累积采样差分得到。完整推进用时仍取 120 日的两端。主对照取四项同时结清的采样边界，分别记录实际覆盖毫秒。每次需求乘加或统计加法计一项。`total` 是选定原生区间的 T，`eligible` 是本次构包验证通过的 E，`g0` 和 `g1` 是即时与等待后采用的项数。CPU 承担 T 减两项之和，包含提前旁路和超时接管。`host` 只计列式 CPU 实写。`reused` 只计消费时确实采用的设备页引用。检查、探测、提交和迟到均不能单独证明加速。等待分位数给出直方图桶上界，溢出或无样本时为空，峰值取整个进程。不可把各线程的等待求和当作关键路径。
+
+**复算工具。** 同包按 `compare_patches.py` 的 `chain-nowait-prefer`、`chain-short-prefer` 和 `chain-cpu-auto` 比较，固定设备和参数。正式验证另用 `python -B scripts/dual_acceptance.py <本地矩阵.json>`。顶层 `builds` 使用 `compare_patches.py pin` 的完整输出，另保留未提交源码摘要。顶层 `cases` 以[五档解压后 SHA-256](save/README.md)为键。每档包含冻结的 `mod_names` 列表和 `mods_sha256`、无补丁 `base` 目录、双链优先 `joint` 目录，以及 `main`、`cpu` 两个各 8 个目录的数组。次序均为 ABBA、BAAB，A 分别为作者主线或同算法 CPU，B 为动态分流。路径相对命令运行目录，不能重复使用同一轮。仅在本地保留矩阵、原始输入与记录。
+
+每档按未舍入的 A/B 取四对中位数。单档筛查要求至少 1.03×、三对以上更快且两组中位数均大于 1。仅传五档矩阵时输出历史回归结果，`regression_only=true`，不能通过独立验收。
+
+**独立战局。** 在看到运行结果前另存一份冻结清单。其 `builds` 与评测矩阵相同。`cases` 逐项列出同一组存档摘要、`role`（`regression` 或 `holdout`）、独立战局标识 `campaign`、`mod_names` 和 `mods_sha256`。五个已知公开战局均列为回归。独立集另含未参与开发的原版和模组战局。同一战局的多个日期只能归入同一回归组，禁止在独立集中重复。轨迹来源和冻结时间由实验者核实，脚本无法从存档摘要推断二者。
+
+使用 `python -B scripts/dual_acceptance.py <结果矩阵> --frozen <冻结清单>`。每个 `main`、`cpu` 数组分别提供两套 ABBA 加 BAAB，共 16 个不同进程。每个独立战局的八对主线倍率取中位数，跨战局等权几何平均须严格大于 1.03，按原始整数纳秒的分数乘积比较。回归组不参与均值，但同样可以否决。若某场景两套四对中位数和按正反顺序合并的两个中位数均小于 1，判稳定退化。总体中位数小于 1 但方向不一致则证据不足。两种情况均不通过。CPU 回退轮不得删除。无效证据退出码为 2，未达门槛为 1。该入口只核验真实的 `chain-auto` 两链矩阵，不能把 `phase-check` 诊断套用为速度结果。
+
+正式发布另需真实家用卡、不同场景稳定性、周结算和镜头移动帧时间、暂停恢复与停用补丁后读档证据。脚本不会自动批准发布。
+
 ### 与动作周期表和地区筛选合测
 
 `-OrderedBatch -AiSchedule` 同时编译两套实验。CPU 动作周期表与地区过滤沿用 `experiment/ai-region-cost` 的思路和 `87f696b` 的 CPU 实现。仅在原版脚本、无 Mod 的单机固定输入中允许地区筛选。启动和退出均核对脚本哈希。`--ai-schedule region-check-cpu` 保留原判断，`region-cpu` 应用两项优化，`cpu` 只使用动作周期表。部署到隔离目录后可沿用上面的 `$fixture` 参数。
@@ -156,6 +451,48 @@ python -B scripts/benchmark.py tuned @fixture --upstream gated --upstream-mask 1
 发射数仅计小包，交付和接管还包括单包处理及排队时已超时的请求。两路径超时比例分别为 62.12% 和 99.79%。映射改善等待，但单轮仍慢于主线。完整基准还需反序对照。
 
 **遇到存档头变化时。** 随后 `gated` 和主线复测出现 `3409494f`，存档头增加 `achievement_eligibility=no`，沿用旧参考时两项一致性检查均失败。保留原校验和这两轮的排除记录。重新生成无补丁参考也得到 `3409494f`。用该参考独立检查主线、筛选档及其复跑，`same_simulation` 和 `same_save_state` 均为真，错误增减为零，计时点无合并。未确认环境变化的原因。筛选档两次都在打包前放弃 39,322 次请求，设备实际交付为零，不能计为 GPU 提速。
+
+### AI 评分、立场索引和跨任务合批
+
+使用上面的隔离副本和 `$fixture`，构建 `-OrderedBatch -AiSchedule`。保持单机、五速、原版脚本和完整显存采样。先跑无补丁参考并固定六个部署文件，先核对再写回。下例用可见的 0 号设备，同卡测试要按实际渲染适配器调整。下列命令各自启动新进程。
+
+~~~powershell
+./.local/hot_batch_test.exe
+./.local/hot_driver_test.exe
+python -B scripts/benchmark.py tuned @fixture --upstream hot-profile
+python -B scripts/benchmark.py tuned @fixture --upstream mod-profile
+python -B scripts/benchmark.py tuned @fixture --upstream wide-verify --upstream-mask 61 --ai-schedule region-check-cpu --market-device 0
+python -B scripts/benchmark.py tuned @fixture --ai-schedule region-cpu
+python -B scripts/benchmark.py tuned @fixture --ai-schedule region-cpu --upstream stance
+python -B scripts/benchmark.py tuned @fixture --upstream cpu --upstream-mask 61
+python -B scripts/benchmark.py tuned @fixture --upstream reply-cpu --upstream-mask 61
+python -B scripts/benchmark.py tuned @fixture --upstream ready --upstream-mask 61 --market-device 0
+python -B scripts/benchmark.py tuned @fixture --upstream nowait --upstream-mask 61 --market-device 0
+~~~
+
+| 实验 | 工作范围与读数 |
+|---|---|
+| P0 `hot-profile` | 保留原生结果。按两个调用点读取 `site0/1`，依次为次数、输入行、通过筛选的行、最大行数、原生微秒数以及五档宽度的调用数。分界为 512、1,024、2,048、4,096。`actions39` 是动作分派数，只有进入具体评分函数才计为一次选择。`bound_us` 估算固定分片调度下删去评分后的末片差值，出现 `outside` 或 `overflow` 时不作完整上限。 |
+| P1 `stance` | 仅可配合 `region-cpu`。按完全相同的定义和立场列表复用有序索引。比较未加索引和加索引的同包结果。`defs` 与 `matches` 是缩减前后候选量，`index_used` 是实际缩减调用。 |
+| P2 `wide-verify` | 仅配合 `region-check-cpu`，先按原生顺序验证，再将数值副本送入不同掩码的分段。原生已经消费的行可以跨调用攒批。`large_mixed` 才表示同一次发射既超过 4,096 行又使用多类计算。`dropped` 为容量或争用等原因放弃采集的行，不含未凑满的线程局部尾包。`peak_pending` 是已观察到的原生计算区间重叠行数，受采样范围和插桩成本影响。 |
+| P2 `ready` | 只接收当次扫描已就绪的矩阵与异步人口包，按原包各自交付。矩阵超出 50 微秒预算由 CPU 接管，人口未命中当行算完。独立预留 64 个人口槽，每槽 128 行。检查 `ready_peak`、`ready_large`、`ready_mixed` 和各类实际 `gpu`，不把后台验证行计作即时交付。 |
+| `nowait` | 市场逐州解析时在 CPU 直接累加，全部通过后一次写回。国家统计、世界市场在打包前回到原生。仅人口增长和消费修正使用异步回复，查不到立即本地计算。检查矩阵项 `gpu=timeout=0`、市场 `cpu>0` 和人口实际命中。只测市场可用掩码 1，不启动 CUDA。 |
+| 人口 `reply-cpu` | 要求选中增长或消费修正。在相同的 8,192 槽表中，CPU 当行完成后立即按完整输入及会话代发布。复用记录在相应人口项的 `reuse`，全部计入 `cpu`，不启动 CUDA。 |
+| P2 `score-cpu`、`score-gpu` | 独立评分对照。设备仅尝试单次 4,096–8,192 行的选择，含打包的等待预算为 100 微秒。未命中条件回到原生或本地计算。没有实际采用结果的运行不能报告对应后端速度。 |
+| P3 `mod-profile`、`mod-empty` | 先核对空来源路径的计数是否保持不变。非空来源按线程每 256 次取连续 16 次，比较八槽内同一小段、同地址和完整有序键值。`node_*` 限于 `0x15d9f40` 工作项的调用树，包括其中的递归。独立的 `mod-empty` 只对已核对调用点且来源项数为零时跳过空扫描。 |
+
+外部 `--upstream-mask` 仍按任务选择。49 为市场、增长、消费修正，61 再含国家统计与世界市场。`wide-verify`、`ready`、`nowait` 不接受海军位 2。内部每块只执行一个运算，掩码 1、2、4、8、16 分别表示评分、按列求和、增长、消费系数和修正乘积。统计与两种市场共用求和逻辑，`market_rows` 汇总这三类输入行，不能当作市场调用数。全局 `families` 是历次掩码的并集，不保证五类同时到齐。`--upstream-copy` 可强制合并复制。
+
+`run.json` 记录全程 `upstream_metrics`。有毫秒时间戳的热点实验另以 `hot_window` 报告 120 日计时窗内首末完整采样差。直方图差值不含峰值列。比较时用 `scripts/compare.py` 核对写回组。旁路和诊断只用 `inspect_run` 复核输入、错误与检查点，不能用于计时排名。
+
+按[双补丁验证](#主线与候选的双补丁验证)固定安装清单。同包对照要求每个进程都匹配候选包的六个文件。下面的 A 为 `ready`，B 为 `nowait`，顺序参数对应各自独立的新进程。只用相同任务掩码、显卡、复制与映射方式。分别计算四个 A 用时除以配对 B 用时的倍率，汇总四对中位数，不能先取每组中位数再平均。
+
+~~~powershell
+python -B scripts/compare_patches.py abba <清单> --backend-pair ready-nowait <A1> <B1> <B2> <A2>
+python -B scripts/compare_patches.py baab <清单> --backend-pair ready-nowait <B3> <A3> <A4> <B4>
+~~~
+
+其他同包组合可选 `cpu-reply`（CPU 直算与 CPU 立即发布）、`stance`（地区筛选与额外立场索引）、`mod-empty`（不启用上游实验与空来源捷径）。后两项控制组不能再叠加其他上游实验。
 
 ### 投资估价和市场差额的有序批处理
 

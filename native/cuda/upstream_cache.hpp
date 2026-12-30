@@ -98,16 +98,19 @@ struct Replies {
         r.busy.clear(std::memory_order_release);
         return same;
     }
+    void remember(const I* x,const I* answer,unsigned n,unsigned o,U generation){
+        auto& r=rows[bucket(x,n)];
+        if(r.busy.test_and_set(std::memory_order_acquire))return;
+        std::memcpy(r.words,x,n*sizeof(I));
+        std::memcpy(r.answer,answer,o*sizeof(I));
+        r.epoch=generation;
+        r.busy.clear(std::memory_order_release);
+    }
     void publish(const Packet& p,const Output& result,U generation){
         const unsigned n=p.s.kind==Growth?10:3,o=p.s.kind==Growth?6:1;
         for(unsigned i=0;i<p.s.rows;i++){
             const I* x=p.x+i*n;
-            auto& r=rows[bucket(x,n)];
-            if(r.busy.test_and_set(std::memory_order_acquire))continue;
-            std::memcpy(r.words,x,n*sizeof(I));
-            std::memcpy(r.answer,result.y+i*o,o*sizeof(I));
-            r.epoch=generation;
-            r.busy.clear(std::memory_order_release);
+            remember(x,result.y+i*o,n,o,generation);
         }
     }
 };

@@ -27,7 +27,7 @@ def conditions(meta):
                 or action_batch.MODES.get(meta['ai_schedule'], 0) & action_batch.VERIFY):
             raise ValueError('Diagnostic run is ineligible for speed comparisons')
         action_batch.validate(meta.get('action_counters'), meta.get('ai_schedule'))
-    if meta.get('upstream') in ('verify', 'fused-verify'):
+    if meta.get('upstream') in upstream_stats.DIAGNOSTICS:
         raise ValueError('Upstream verification is not performance evidence')
     if 'ordered_batch' in meta or 'ordered_counters' in meta:
         ordered_evidence(meta)
@@ -52,7 +52,9 @@ def conditions(meta):
         plan = tuple(meta.get(key) for key in
                      ('save_sha256', 'content_sha256', 'start', 'end', 'days', 'checkpoint', 'until'))
     return ([arg for arg in args if not arg.startswith('-userdir=')], meta.get('settings_sha256'),
-            plan, meta.get('visible', False), bool(meta.get('vram_stats')))
+            plan, meta.get('visible', False), bool(meta.get('vram_stats')),
+            tuple(meta.get('adapter_check', {}).get(k) for k in ('luid', 'ordinal', 'floor')),
+            bool(meta.get('render_on_cuda')))
 
 
 def engine_proof(meta, records):
@@ -367,6 +369,17 @@ def inspect_run(folder, meta=None):
         meta = json.loads((folder / 'run.json').read_text())
     if upstream_stats.evidence(folder, meta) != meta.get('upstream_metrics'):
         raise ValueError('Upstream sample results changed')
+    if 'adapter_check' in meta:
+        import vram
+        from live_stats import bounds
+        check = meta['adapter_check']
+        rendering = vram.render_luid(folder, *bounds(folder, meta), check['dxgi'])
+        gpu_id = meta.get('upstream_metrics', {}).get('luid')
+        if (rendering != check['render_luid'] or rendering != check['luid'] or
+                meta['adapters'].get(rendering) != check['ordinal'] or
+                check['board']['free'] < check['floor'] or not check['board']['wddm'] or
+                (gpu_id and int(gpu_id, 16) and gpu_id != rendering)):
+            raise ValueError('WDDM render/compute evidence changed')
     if 'ordered_depth' in meta or 'ordered_streams' in meta or (folder/'engine.csv.ordered').exists():
         if 'ordered_depth' not in meta or 'ordered_streams' not in meta or 'ordered_batch' not in meta:
             raise ValueError('Undeclared ordered experiment')
